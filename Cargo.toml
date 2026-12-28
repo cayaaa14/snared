@@ -1,0 +1,36 @@
+[package]
+name = "snared"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight, general-purpose local IP ban daemon for Linux (nftables)"
+license = "MIT"
+repository = "https://github.com/wardix/snared"
+rust-version = "1.80"
+
+[dependencies]
+axum = "0.8"
+ipnet = "2"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

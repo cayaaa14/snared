@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use snared::allowlist::Allowlist;
 use snared::dedupe::DedupeCache;
-use snared::nft::{NftError, NftExecutor, NftTarget};
+use snared::nft::{bootstrap_nftables, NftError, NftExecutor, NftTarget, SubprocessNftExecutor};
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
@@ -81,6 +81,7 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
             flush_interval: Duration::from_millis(40),
             target: NftTarget {
                 table: "snared".to_string(),
+                chain: "input".to_string(),
                 set_v4: "blocked_v4".to_string(),
                 set_v6: "blocked_v6".to_string(),
             },
@@ -211,10 +212,41 @@ async fn subprocess_nft_executor_passes_f_dash_and_pipes_stdin() {
     std::fs::write(&fake_nft, script).unwrap();
     std::fs::set_permissions(&fake_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let executor = snared::nft::SubprocessNftExecutor::new(fake_nft, Duration::from_secs(5));
+    let executor = SubprocessNftExecutor::new(fake_nft, Duration::from_secs(5));
     let payload = "add element inet snared blocked_v4 { 203.0.113.10 timeout 3600s }\n";
     executor.apply(payload).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&captured_args).unwrap(), "-f -");
     assert_eq!(std::fs::read_to_string(&captured_stdin).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn bootstrap_nftables_invokes_nft_and_matches_static_deploy_conf() {
+    let tmp = TempDir::new().unwrap();
+    let fake_nft = tmp.path().join("fake-nft.sh");
+    let captured_stdin = tmp.path().join("bootstrap.nft");
+
+    let script = format!("#!/bin/sh\ncat > '{}'\n", captured_stdin.display());
+    std::fs::write(&fake_nft, script).unwrap();
+    std::fs::set_permissions(&fake_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let executor = SubprocessNftExecutor::new(fake_nft, Duration::from_secs(5));
+    let target = NftTarget {
+        table: "snared".to_string(),
+        chain: "input".to_string(),
+        set_v4: "blocked_v4".to_string(),
+        set_v6: "blocked_v6".to_string(),
+    };
+
+    bootstrap_nftables(&executor, &target).await.unwrap();
+    let generated = std::fs::read_to_string(&captured_stdin).unwrap();
+
+    // Verify deploy/nftables-snared.conf stays in sync with the generated bootstrap statements
+    let static_conf = include_str!("../deploy/nftables-snared.conf");
+    for line in generated.lines() {
+        assert!(
+            static_conf.contains(line),
+            "deploy/nftables-snared.conf is missing bootstrap line: {line}"
+        );
+    }
 }

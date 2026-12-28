@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use snared::allowlist::Allowlist;
 use snared::config::{DaemonConfig, LogFormat, DEFAULT_CONFIG_PATH};
 use snared::dedupe::DedupeCache;
-use snared::nft::{NftTarget, SubprocessNftExecutor};
+use snared::nft::{bootstrap_nftables, NftTarget, SubprocessNftExecutor};
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
@@ -44,11 +44,13 @@ async fn main() -> ExitCode {
 
     if cli.check_config {
         println!(
-            "Configuration valid: {} (socket={}, mode={:04o}, table=inet {}, profiles={}, allowlist={})",
+            "Configuration valid: {} (socket={}, mode={:04o}, table=inet {}, chain={}, auto_bootstrap={}, profiles={}, allowlist={})",
             cli.config.display(),
             config.socket_path.display(),
             config.socket_mode,
             config.nft_table,
+            config.nft_chain,
+            config.nft_auto_bootstrap,
             config.policy.profiles.len(),
             config.allowlist.len(),
         );
@@ -56,6 +58,44 @@ async fn main() -> ExitCode {
     }
 
     init_tracing(&config);
+
+    let executor = Arc::new(SubprocessNftExecutor::new(
+        config.nft_binary.clone(),
+        config.nft_timeout,
+    ));
+    let nft_target = NftTarget {
+        table: config.nft_table.clone(),
+        chain: config.nft_chain.clone(),
+        set_v4: config.nft_set_v4.clone(),
+        set_v6: config.nft_set_v6.clone(),
+    };
+
+    if config.nft_auto_bootstrap {
+        if let Err(err) = bootstrap_nftables(executor.as_ref(), &nft_target).await {
+            error!(
+                table = %nft_target.table,
+                chain = %nft_target.chain,
+                set_v4 = %nft_target.set_v4,
+                set_v6 = %nft_target.set_v6,
+                error = %err,
+                "failed to auto-bootstrap nftables schema (set nftables.auto_bootstrap = false to manage schema externally)"
+            );
+            return ExitCode::FAILURE;
+        }
+        info!(
+            table = %nft_target.table,
+            chain = %nft_target.chain,
+            set_v4 = %nft_target.set_v4,
+            set_v6 = %nft_target.set_v6,
+            "nftables dual-stack schema bootstrapped"
+        );
+    } else {
+        info!(
+            table = %nft_target.table,
+            chain = %nft_target.chain,
+            "nftables auto-bootstrap disabled; expecting externally managed schema"
+        );
+    }
 
     let listener = match bind_unix_socket(&config.socket_path, config.socket_mode) {
         Ok(listener) => listener,
@@ -75,8 +115,10 @@ async fn main() -> ExitCode {
         socket = %config.socket_path.display(),
         mode = format_args!("{:04o}", config.socket_mode),
         table = %config.nft_table,
+        chain = %config.nft_chain,
         set_v4 = %config.nft_set_v4,
         set_v6 = %config.nft_set_v6,
+        auto_bootstrap = config.nft_auto_bootstrap,
         default_profile = %config.policy.default_profile,
         ban_ttl_secs = config.ban_ttl.as_secs(),
         dedupe_cooldown_secs = config.dedupe_cooldown.as_secs(),
@@ -86,18 +128,10 @@ async fn main() -> ExitCode {
 
     let (tx, rx) = mpsc::channel(config.channel_capacity);
 
-    let executor = Arc::new(SubprocessNftExecutor::new(
-        config.nft_binary.clone(),
-        config.nft_timeout,
-    ));
     let worker_config = BatchWorkerConfig {
         max_batch_size: config.batch_max_size,
         flush_interval: config.batch_flush_interval,
-        target: NftTarget {
-            table: config.nft_table.clone(),
-            set_v4: config.nft_set_v4.clone(),
-            set_v6: config.nft_set_v6.clone(),
-        },
+        target: nft_target,
     };
     let worker_handle = tokio::spawn(run_batch_worker(rx, executor, worker_config));
 

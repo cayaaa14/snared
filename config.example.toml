@@ -1,0 +1,71 @@
+# snared configuration file
+# Default location: /etc/snared/config.toml
+# Override path via `--config <PATH>` or `SNARED_CONFIG=<PATH>`.
+# Validate without starting the daemon via `snared --check-config`.
+
+[server]
+# Local Unix domain socket path for proxy mirrors and backend signals.
+socket_path = "/run/snared/snared.sock"
+# Octal file permissions for the Unix socket (e.g. "0660" for group access by nginx/caddy).
+socket_mode = "0660"
+# Bounded mpsc channel capacity between HTTP handlers and the nftables worker.
+channel_capacity = 4096
+# Cooldown window to suppress duplicate ban signals from request bursts (supports ms, s, m, h, d, w).
+dedupe_cooldown = "30s"
+# Maximum number of IPs kept in the in-memory deduplication cache.
+dedupe_max_entries = 100000
+
+[nftables]
+# Path or binary name for the `nft` CLI executable.
+binary = "nft"
+# Name of the `inet` nftables table.
+table = "snared"
+# Dual-stack timeout set names inside the `inet` table.
+set_v4 = "blocked_v4"
+set_v6 = "blocked_v6"
+# Maximum ban entries flushed per atomic `nft -f -` transaction.
+batch_max_size = 128
+# Maximum wait before flushing a partial batch.
+batch_flush_interval = "100ms"
+# Subprocess timeout for each `nft -f -` invocation.
+timeout = "5s"
+
+[policy]
+# Default policy profile applied when no route-specific profile matches.
+# Must reference a profile defined under [policy.profiles.<name>].
+default_profile = "instant"
+
+[policy.profiles.instant]
+# Immediate ban on first hit (ideal for honeypot traps like /.env or /.git/config).
+mode = "instant"
+ban_ttl = "24h"
+# Optional escalating ban durations for repeat offenders.
+escalations = ["24h", "7d"]
+
+[policy.profiles.bruteforce]
+# Strike-window policy requiring `threshold` hits within `window` before banning.
+mode = "threshold"
+threshold = 5
+window = "15m"
+ban_ttl = "1h"
+escalations = ["1h", "24h", "7d"]
+
+# Optional route/signal-to-profile mappings. Every value must match a defined profile.
+[policy.routes]
+"/_honeypot_trap" = "instant"
+"auth_failed" = "bruteforce"
+
+[allowlist]
+# CIDR ranges or single IPs exempt from banning.
+# Loopback addresses (127.0.0.0/8 and ::1) are always hardcoded as allowed.
+cidrs = [
+    "10.0.0.0/8",
+    "192.168.0.0/16",
+    "fc00::/7",
+]
+
+[logging]
+# Log level: trace | debug | info | warn | error
+level = "info"
+# Output format: pretty | json
+format = "pretty"

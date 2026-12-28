@@ -1,17 +1,126 @@
-use std::env;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ipnet::IpNet;
+use serde::Deserialize;
 
-/// Runtime configuration for the core `snared` daemon.
+/// Default filesystem path for the TOML configuration file.
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/snared/config.toml";
+
+/// Structured error returned when loading or validating `snared` configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    pub message: String,
+}
+
+impl ConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Supported log output formats under `[logging]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+/// Supported ban enforcement modes for a policy profile under `[policy.profiles.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyMode {
+    Instant,
+    Threshold,
+}
+
+/// Validated ban policy profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyProfile {
+    pub mode: PolicyMode,
+    pub ban_ttl: Duration,
+    pub threshold: Option<u32>,
+    pub window: Option<Duration>,
+    pub escalations: Vec<Duration>,
+}
+
+/// Validated `[policy]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub default_profile: String,
+    pub profiles: BTreeMap<String, PolicyProfile>,
+    pub routes: BTreeMap<String, String>,
+}
+
+impl PolicyConfig {
+    /// Returns the default policy profile (guaranteed to exist after validation).
+    pub fn default_ban_ttl(&self) -> Duration {
+        self.profiles
+            .get(&self.default_profile)
+            .map(|p| p.ban_ttl)
+            .unwrap_or(Duration::from_secs(3600))
+    }
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "instant".to_string(),
+            PolicyProfile {
+                mode: PolicyMode::Instant,
+                ban_ttl: Duration::from_secs(3600),
+                threshold: None,
+                window: None,
+                escalations: Vec::new(),
+            },
+        );
+        Self {
+            default_profile: "instant".to_string(),
+            profiles,
+            routes: BTreeMap::new(),
+        }
+    }
+}
+
+/// Validated `[logging]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub format: LogFormat,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            format: LogFormat::Pretty,
+        }
+    }
+}
+
+/// Validated runtime configuration for the `snared` daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     /// Path to the Unix domain socket listener.
     pub socket_path: PathBuf,
     /// File mode bits applied to the Unix domain socket (default: `0o660`).
     pub socket_mode: u32,
-    /// Default TTL for banned IPs in nftables sets.
+    /// Default TTL for banned IPs in nftables sets (derived from `policy.default_profile`).
     pub ban_ttl: Duration,
     /// Cooldown window for suppressing repeated ban signals for the same IP.
     pub dedupe_cooldown: Duration,
@@ -35,14 +144,20 @@ pub struct DaemonConfig {
     pub nft_set_v6: String,
     /// Additional CIDR ranges exempt from banning (loopback is always allowed).
     pub allowlist: Vec<IpNet>,
+    /// Validated ban policies and route-to-profile mappings.
+    pub policy: PolicyConfig,
+    /// Logging level and output format.
+    pub logging: LoggingConfig,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
+        let policy = PolicyConfig::default();
+        let ban_ttl = policy.default_ban_ttl();
         Self {
             socket_path: PathBuf::from("/run/snared/snared.sock"),
             socket_mode: 0o660,
-            ban_ttl: Duration::from_secs(3600),
+            ban_ttl,
             dedupe_cooldown: Duration::from_secs(30),
             dedupe_max_entries: 100_000,
             channel_capacity: 4096,
@@ -54,145 +169,504 @@ impl Default for DaemonConfig {
             nft_set_v4: "blocked_v4".to_string(),
             nft_set_v6: "blocked_v6".to_string(),
             allowlist: Vec::new(),
+            policy,
+            logging: LoggingConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    server: RawServerConfig,
+    nftables: RawNftablesConfig,
+    policy: RawPolicyConfig,
+    allowlist: RawAllowlistConfig,
+    logging: RawLoggingConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawServerConfig {
+    socket_path: PathBuf,
+    socket_mode: String,
+    channel_capacity: usize,
+    dedupe_cooldown: String,
+    dedupe_max_entries: usize,
+}
+
+impl Default for RawServerConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from("/run/snared/snared.sock"),
+            socket_mode: "0660".to_string(),
+            channel_capacity: 4096,
+            dedupe_cooldown: "30s".to_string(),
+            dedupe_max_entries: 100_000,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawNftablesConfig {
+    binary: PathBuf,
+    table: String,
+    set_v4: String,
+    set_v6: String,
+    batch_max_size: usize,
+    batch_flush_interval: String,
+    timeout: String,
+}
+
+impl Default for RawNftablesConfig {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::from("nft"),
+            table: "snared".to_string(),
+            set_v4: "blocked_v4".to_string(),
+            set_v6: "blocked_v6".to_string(),
+            batch_max_size: 128,
+            batch_flush_interval: "100ms".to_string(),
+            timeout: "5s".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPolicyConfig {
+    default_profile: String,
+    profiles: BTreeMap<String, RawPolicyProfile>,
+    routes: BTreeMap<String, String>,
+}
+
+impl Default for RawPolicyConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: "instant".to_string(),
+            profiles: BTreeMap::new(),
+            routes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicyProfile {
+    mode: PolicyMode,
+    ban_ttl: String,
+    threshold: Option<u32>,
+    window: Option<String>,
+    #[serde(default)]
+    escalations: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAllowlistConfig {
+    cidrs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLoggingConfig {
+    level: String,
+    format: String,
+}
+
+impl Default for RawLoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            format: "pretty".to_string(),
         }
     }
 }
 
 impl DaemonConfig {
-    /// Loads configuration overrides from `SNARED_*` environment variables.
-    pub fn from_env() -> Result<Self, String> {
-        let mut cfg = Self::default();
+    /// Loads and validates a TOML configuration file from `path`.
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let content = std::fs::read_to_string(path).map_err(|err| {
+            ConfigError::new(format!(
+                "failed to read config file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_toml_str(&content).map_err(|err| {
+            ConfigError::new(format!(
+                "invalid configuration in '{}': {err}",
+                path.display()
+            ))
+        })
+    }
 
-        if let Ok(val) = env::var("SNARED_SOCKET_PATH") {
-            if !val.trim().is_empty() {
-                cfg.socket_path = PathBuf::from(val);
-            }
+    /// Parses and validates a TOML configuration string.
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(input)
+            .map_err(|err| ConfigError::new(format!("TOML parse error: {err}")))?;
+
+        Self::validate_raw(raw)
+    }
+
+    fn validate_raw(raw: RawConfig) -> Result<Self, ConfigError> {
+        // [server]
+        if raw.server.socket_path.as_os_str().is_empty() {
+            return Err(ConfigError::new("server.socket_path must not be empty"));
+        }
+        let socket_mode = parse_socket_mode(&raw.server.socket_mode)?;
+        if raw.server.channel_capacity == 0 {
+            return Err(ConfigError::new(
+                "server.channel_capacity must be greater than 0",
+            ));
+        }
+        let dedupe_cooldown =
+            parse_duration("server.dedupe_cooldown", &raw.server.dedupe_cooldown)?;
+        if raw.server.dedupe_max_entries == 0 {
+            return Err(ConfigError::new(
+                "server.dedupe_max_entries must be greater than 0",
+            ));
         }
 
-        if let Ok(val) = env::var("SNARED_SOCKET_MODE") {
-            let trimmed = val.trim().trim_start_matches("0o").trim_start_matches("0O");
-            cfg.socket_mode = u32::from_str_radix(trimmed, 8)
-                .map_err(|e| format!("invalid SNARED_SOCKET_MODE '{val}': {e}"))?;
+        // [nftables]
+        if raw.nftables.binary.as_os_str().is_empty() {
+            return Err(ConfigError::new("nftables.binary must not be empty"));
+        }
+        let nft_table = validate_nft_identifier("nftables.table", &raw.nftables.table)?;
+        let nft_set_v4 = validate_nft_identifier("nftables.set_v4", &raw.nftables.set_v4)?;
+        let nft_set_v6 = validate_nft_identifier("nftables.set_v6", &raw.nftables.set_v6)?;
+        if raw.nftables.batch_max_size == 0 {
+            return Err(ConfigError::new(
+                "nftables.batch_max_size must be greater than 0",
+            ));
+        }
+        let batch_flush_interval = parse_nonzero_duration(
+            "nftables.batch_flush_interval",
+            &raw.nftables.batch_flush_interval,
+        )?;
+        let nft_timeout = parse_nonzero_duration("nftables.timeout", &raw.nftables.timeout)?;
+
+        // [policy]
+        let policy = validate_policy(raw.policy)?;
+        let ban_ttl = policy.default_ban_ttl();
+
+        // [allowlist]
+        let mut allowlist = Vec::with_capacity(raw.allowlist.cidrs.len());
+        for (idx, entry) in raw.allowlist.cidrs.iter().enumerate() {
+            allowlist.push(parse_cidr_entry(idx, entry)?);
         }
 
-        if let Ok(val) = env::var("SNARED_BAN_TTL_SECS") {
-            let secs = parse_nonzero_u64("SNARED_BAN_TTL_SECS", &val)?;
-            cfg.ban_ttl = Duration::from_secs(secs);
-        }
+        // [logging]
+        let logging = validate_logging(raw.logging)?;
 
-        if let Ok(val) = env::var("SNARED_DEDUPE_COOLDOWN_SECS") {
-            let secs: u64 = val
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid SNARED_DEDUPE_COOLDOWN_SECS '{val}': {e}"))?;
-            cfg.dedupe_cooldown = Duration::from_secs(secs);
-        }
-
-        if let Ok(val) = env::var("SNARED_DEDUPE_MAX_ENTRIES") {
-            cfg.dedupe_max_entries = parse_nonzero_usize("SNARED_DEDUPE_MAX_ENTRIES", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_CHANNEL_CAPACITY") {
-            cfg.channel_capacity = parse_nonzero_usize("SNARED_CHANNEL_CAPACITY", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_BATCH_MAX_SIZE") {
-            cfg.batch_max_size = parse_nonzero_usize("SNARED_BATCH_MAX_SIZE", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_BATCH_FLUSH_MS") {
-            let ms = parse_nonzero_u64("SNARED_BATCH_FLUSH_MS", &val)?;
-            cfg.batch_flush_interval = Duration::from_millis(ms);
-        }
-
-        if let Ok(val) = env::var("SNARED_NFT_BINARY") {
-            if !val.trim().is_empty() {
-                cfg.nft_binary = PathBuf::from(val);
-            }
-        }
-
-        if let Ok(val) = env::var("SNARED_NFT_TIMEOUT_SECS") {
-            let secs = parse_nonzero_u64("SNARED_NFT_TIMEOUT_SECS", &val)?;
-            cfg.nft_timeout = Duration::from_secs(secs);
-        }
-
-        if let Ok(val) = env::var("SNARED_NFT_TABLE") {
-            cfg.nft_table = validate_nft_identifier("SNARED_NFT_TABLE", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_NFT_SET_V4") {
-            cfg.nft_set_v4 = validate_nft_identifier("SNARED_NFT_SET_V4", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_NFT_SET_V6") {
-            cfg.nft_set_v6 = validate_nft_identifier("SNARED_NFT_SET_V6", &val)?;
-        }
-
-        if let Ok(val) = env::var("SNARED_ALLOWLIST") {
-            cfg.allowlist = parse_allowlist(&val)?;
-        }
-
-        Ok(cfg)
+        Ok(Self {
+            socket_path: raw.server.socket_path,
+            socket_mode,
+            ban_ttl,
+            dedupe_cooldown,
+            dedupe_max_entries: raw.server.dedupe_max_entries,
+            channel_capacity: raw.server.channel_capacity,
+            batch_max_size: raw.nftables.batch_max_size,
+            batch_flush_interval,
+            nft_binary: raw.nftables.binary,
+            nft_timeout,
+            nft_table,
+            nft_set_v4,
+            nft_set_v6,
+            allowlist,
+            policy,
+            logging,
+        })
     }
 }
 
-/// Parses a comma-separated list of CIDR ranges or single IPs into `Vec<IpNet>`.
-pub fn parse_allowlist(raw: &str) -> Result<Vec<IpNet>, String> {
-    let mut nets = Vec::new();
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
+fn validate_policy(raw: RawPolicyConfig) -> Result<PolicyConfig, ConfigError> {
+    let default_profile = raw.default_profile.trim().to_string();
+    if default_profile.is_empty() {
+        return Err(ConfigError::new("policy.default_profile must not be empty"));
+    }
+
+    let mut profiles = BTreeMap::new();
+    if raw.profiles.is_empty() {
+        profiles.insert(
+            "instant".to_string(),
+            PolicyProfile {
+                mode: PolicyMode::Instant,
+                ban_ttl: Duration::from_secs(3600),
+                threshold: None,
+                window: None,
+                escalations: Vec::new(),
+            },
+        );
+    } else {
+        for (name, profile) in raw.profiles {
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                return Err(ConfigError::new(
+                    "policy.profiles contains an empty profile name",
+                ));
+            }
+            let ban_ttl = parse_min_one_sec_duration(
+                &format!("policy.profiles.{trimmed_name}.ban_ttl"),
+                &profile.ban_ttl,
+            )?;
+
+            let (threshold, window) = match profile.mode {
+                PolicyMode::Instant => {
+                    if profile.threshold.is_some() || profile.window.is_some() {
+                        return Err(ConfigError::new(format!(
+                            "policy.profiles.{trimmed_name}: 'threshold' and 'window' are only valid when mode = \"threshold\""
+                        )));
+                    }
+                    (None, None)
+                }
+                PolicyMode::Threshold => {
+                    let threshold = profile.threshold.ok_or_else(|| {
+                        ConfigError::new(format!(
+                            "policy.profiles.{trimmed_name}.threshold is required when mode = \"threshold\""
+                        ))
+                    })?;
+                    if threshold == 0 {
+                        return Err(ConfigError::new(format!(
+                            "policy.profiles.{trimmed_name}.threshold must be at least 1"
+                        )));
+                    }
+                    let raw_window = profile.window.as_deref().ok_or_else(|| {
+                        ConfigError::new(format!(
+                            "policy.profiles.{trimmed_name}.window is required when mode = \"threshold\""
+                        ))
+                    })?;
+                    let window = parse_nonzero_duration(
+                        &format!("policy.profiles.{trimmed_name}.window"),
+                        raw_window,
+                    )?;
+                    (Some(threshold), Some(window))
+                }
+            };
+
+            let mut escalations = Vec::with_capacity(profile.escalations.len());
+            for (idx, dur_str) in profile.escalations.iter().enumerate() {
+                let dur = parse_min_one_sec_duration(
+                    &format!("policy.profiles.{trimmed_name}.escalations[{idx}]"),
+                    dur_str,
+                )?;
+                escalations.push(dur);
+            }
+
+            profiles.insert(
+                trimmed_name.to_string(),
+                PolicyProfile {
+                    mode: profile.mode,
+                    ban_ttl,
+                    threshold,
+                    window,
+                    escalations,
+                },
+            );
         }
-        let net = match trimmed.parse::<IpNet>() {
-            Ok(net) => net,
-            Err(_) => {
-                let ip = trimmed
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|e| format!("invalid allowlist entry '{trimmed}': {e}"))?;
-                IpNet::from(ip)
+    }
+
+    if !profiles.contains_key(&default_profile) {
+        let available: Vec<&str> = profiles.keys().map(String::as_str).collect();
+        return Err(ConfigError::new(format!(
+            "policy.default_profile references unknown profile '{default_profile}' (defined profiles: {})",
+            available.join(", ")
+        )));
+    }
+
+    let mut routes = BTreeMap::new();
+    for (route, profile_name) in raw.routes {
+        let trimmed_route = route.trim();
+        if trimmed_route.is_empty() {
+            return Err(ConfigError::new(
+                "policy.routes contains an empty route key",
+            ));
+        }
+        let trimmed_profile = profile_name.trim();
+        if !profiles.contains_key(trimmed_profile) {
+            let available: Vec<&str> = profiles.keys().map(String::as_str).collect();
+            return Err(ConfigError::new(format!(
+                "policy.routes['{trimmed_route}'] references unknown profile '{trimmed_profile}' (defined profiles: {})",
+                available.join(", ")
+            )));
+        }
+        routes.insert(trimmed_route.to_string(), trimmed_profile.to_string());
+    }
+
+    Ok(PolicyConfig {
+        default_profile,
+        profiles,
+        routes,
+    })
+}
+
+fn validate_logging(raw: RawLoggingConfig) -> Result<LoggingConfig, ConfigError> {
+    let level = raw.level.trim().to_ascii_lowercase();
+    match level.as_str() {
+        "trace" | "debug" | "info" | "warn" | "error" => {}
+        _ => {
+            return Err(ConfigError::new(format!(
+                "invalid logging.level '{}': expected one of trace, debug, info, warn, error",
+                raw.level
+            )));
+        }
+    }
+
+    let format = match raw.format.trim().to_ascii_lowercase().as_str() {
+        "pretty" => LogFormat::Pretty,
+        "json" => LogFormat::Json,
+        _ => {
+            return Err(ConfigError::new(format!(
+                "invalid logging.format '{}': expected 'pretty' or 'json'",
+                raw.format
+            )));
+        }
+    };
+
+    Ok(LoggingConfig { level, format })
+}
+
+/// Parses an octal Unix socket permission mode (e.g. `"0660"`, `"660"`, `"0o660"`).
+pub fn parse_socket_mode(raw: &str) -> Result<u32, ConfigError> {
+    let trimmed = raw.trim();
+    let octal = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+
+    if octal.is_empty() || octal.len() > 4 || !octal.chars().all(|c| ('0'..='7').contains(&c)) {
+        return Err(ConfigError::new(format!(
+            "invalid server.socket_mode '{raw}': expected octal mode between 0000 and 0777 (e.g. \"0660\")"
+        )));
+    }
+
+    let mode = u32::from_str_radix(octal, 8)
+        .map_err(|err| ConfigError::new(format!("invalid server.socket_mode '{raw}': {err}")))?;
+
+    if mode > 0o777 {
+        return Err(ConfigError::new(format!(
+            "invalid server.socket_mode '{raw}': mode must not exceed 0777"
+        )));
+    }
+
+    Ok(mode)
+}
+
+/// Parses a human-readable duration string such as `"100ms"`, `"30s"`, `"15m"`, `"24h"`, `"7d"`, `"1w"`,
+/// or compound values like `"1h30m"`.
+pub fn parse_duration(field: &str, raw: &str) -> Result<Duration, ConfigError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(ConfigError::new(format!(
+            "invalid {field} '{raw}': duration must not be empty"
+        )));
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u128 = 0;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(ConfigError::new(format!(
+                "invalid {field} '{raw}': expected integer followed by unit (ms, s, m, h, d, w)"
+            )));
+        }
+        let value: u128 = s[num_start..i].parse().map_err(|_| {
+            ConfigError::new(format!("invalid {field} '{raw}': numeric value overflow"))
+        })?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let multiplier_ms: u128 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            "w" => 604_800_000,
+            _ => {
+                return Err(ConfigError::new(format!(
+                    "invalid {field} '{raw}': unsupported unit '{unit}' (expected ms, s, m, h, d, w)"
+                )));
             }
         };
-        nets.push(net);
+
+        let part_ms = value.checked_mul(multiplier_ms).ok_or_else(|| {
+            ConfigError::new(format!("invalid {field} '{raw}': duration overflow"))
+        })?;
+        total_ms = total_ms.checked_add(part_ms).ok_or_else(|| {
+            ConfigError::new(format!("invalid {field} '{raw}': duration overflow"))
+        })?;
     }
-    Ok(nets)
+
+    let total_ms_u64 = u64::try_from(total_ms).map_err(|_| {
+        ConfigError::new(format!(
+            "invalid {field} '{raw}': duration exceeds supported range"
+        ))
+    })?;
+
+    Ok(Duration::from_millis(total_ms_u64))
+}
+
+fn parse_nonzero_duration(field: &str, raw: &str) -> Result<Duration, ConfigError> {
+    let dur = parse_duration(field, raw)?;
+    if dur.is_zero() {
+        return Err(ConfigError::new(format!(
+            "invalid {field} '{raw}': duration must be greater than 0"
+        )));
+    }
+    Ok(dur)
+}
+
+fn parse_min_one_sec_duration(field: &str, raw: &str) -> Result<Duration, ConfigError> {
+    let dur = parse_duration(field, raw)?;
+    if dur < Duration::from_secs(1) {
+        return Err(ConfigError::new(format!(
+            "invalid {field} '{raw}': ban duration must be at least 1s"
+        )));
+    }
+    Ok(dur)
+}
+
+fn parse_cidr_entry(idx: usize, raw: &str) -> Result<IpNet, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::new(format!(
+            "invalid allowlist.cidrs[{idx}]: entry must not be empty"
+        )));
+    }
+    if let Ok(net) = trimmed.parse::<IpNet>() {
+        return Ok(net);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(IpNet::from(ip));
+    }
+    Err(ConfigError::new(format!(
+        "invalid allowlist.cidrs[{idx}] '{raw}': expected valid IPv4/IPv6 CIDR (e.g. \"10.0.0.0/8\") or IP address"
+    )))
 }
 
 /// Validates an nftables table or set identifier to prevent script injection.
-pub fn validate_nft_identifier(field: &str, value: &str) -> Result<String, String> {
+pub fn validate_nft_identifier(field: &str, value: &str) -> Result<String, ConfigError> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err(format!(
+        return Err(ConfigError::new(format!(
             "invalid {field} '{value}': must be non-empty ASCII alphanumeric, '_' or '-'"
-        ));
+        )));
     }
     Ok(trimmed.to_string())
-}
-
-fn parse_nonzero_u64(name: &str, raw: &str) -> Result<u64, String> {
-    let val: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid {name} '{raw}': {e}"))?;
-    if val == 0 {
-        return Err(format!("{name} must be greater than 0"));
-    }
-    Ok(val)
-}
-
-fn parse_nonzero_usize(name: &str, raw: &str) -> Result<usize, String> {
-    let val: usize = raw
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid {name} '{raw}': {e}"))?;
-    if val == 0 {
-        return Err(format!("{name} must be greater than 0"));
-    }
-    Ok(val)
 }
 
 #[cfg(test)]
@@ -200,12 +674,119 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cidr_and_single_ip_allowlist() {
-        let nets = parse_allowlist("10.0.0.0/8, 192.168.1.5, 2001:db8::/32").unwrap();
-        assert_eq!(nets.len(), 3);
-        assert_eq!(nets[0].to_string(), "10.0.0.0/8");
-        assert_eq!(nets[1].to_string(), "192.168.1.5/32");
-        assert_eq!(nets[2].to_string(), "2001:db8::/32");
+    fn parses_duration_units_and_compound_values() {
+        assert_eq!(
+            parse_duration("d", "100ms").unwrap(),
+            Duration::from_millis(100)
+        );
+        assert_eq!(parse_duration("d", "30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(
+            parse_duration("d", "15m").unwrap(),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            parse_duration("d", "24h").unwrap(),
+            Duration::from_secs(86_400)
+        );
+        assert_eq!(
+            parse_duration("d", "7d").unwrap(),
+            Duration::from_secs(604_800)
+        );
+        assert_eq!(
+            parse_duration("d", "1w").unwrap(),
+            Duration::from_secs(604_800)
+        );
+        assert_eq!(
+            parse_duration("d", "1h30m").unwrap(),
+            Duration::from_secs(5400)
+        );
+
+        assert!(parse_duration("d", "").is_err());
+        assert!(parse_duration("d", "15").is_err());
+        assert!(parse_duration("d", "10x").is_err());
+        assert!(parse_duration("d", "-5m").is_err());
+    }
+
+    #[test]
+    fn validates_socket_mode_octal() {
+        assert_eq!(parse_socket_mode("0660").unwrap(), 0o660);
+        assert_eq!(parse_socket_mode("600").unwrap(), 0o600);
+        assert_eq!(parse_socket_mode("0o640").unwrap(), 0o640);
+
+        assert!(parse_socket_mode("").is_err());
+        assert!(parse_socket_mode("0888").is_err());
+        assert!(parse_socket_mode("1777").is_err());
+        assert!(parse_socket_mode("rwxr-xr-x").is_err());
+    }
+
+    #[test]
+    fn parses_example_config_cleanly() {
+        let example = include_str!("../config.example.toml");
+        let cfg = DaemonConfig::from_toml_str(example).unwrap();
+
+        assert_eq!(cfg.socket_path, PathBuf::from("/run/snared/snared.sock"));
+        assert_eq!(cfg.socket_mode, 0o660);
+        assert_eq!(cfg.ban_ttl, Duration::from_secs(86_400));
+        assert_eq!(cfg.dedupe_cooldown, Duration::from_secs(30));
+        assert_eq!(cfg.batch_flush_interval, Duration::from_millis(100));
+        assert_eq!(cfg.nft_table, "snared");
+        assert_eq!(cfg.allowlist.len(), 3);
+        assert_eq!(cfg.policy.default_profile, "instant");
+        assert_eq!(cfg.policy.profiles.len(), 2);
+        assert_eq!(
+            cfg.policy.routes.get("/_honeypot_trap").map(String::as_str),
+            Some("instant")
+        );
+        assert_eq!(cfg.logging.level, "info");
+        assert_eq!(cfg.logging.format, LogFormat::Pretty);
+    }
+
+    #[test]
+    fn rejects_invalid_cidr_profile_ref_and_unknown_fields() {
+        let bad_cidr = r#"
+[allowlist]
+cidrs = ["not-a-cidr"]
+"#;
+        let err = DaemonConfig::from_toml_str(bad_cidr).unwrap_err();
+        assert!(err.to_string().contains("allowlist.cidrs[0]"));
+
+        let bad_default_profile = r#"
+[policy]
+default_profile = "missing"
+"#;
+        let err = DaemonConfig::from_toml_str(bad_default_profile).unwrap_err();
+        assert!(err.to_string().contains("unknown profile 'missing'"));
+
+        let bad_route_profile = r#"
+[policy]
+default_profile = "instant"
+
+[policy.profiles.instant]
+mode = "instant"
+ban_ttl = "1h"
+
+[policy.routes]
+"/_trap" = "ghost"
+"#;
+        let err = DaemonConfig::from_toml_str(bad_route_profile).unwrap_err();
+        assert!(err.to_string().contains("unknown profile 'ghost'"));
+
+        let bad_threshold = r#"
+[policy]
+default_profile = "strict"
+
+[policy.profiles.strict]
+mode = "threshold"
+ban_ttl = "15m"
+"#;
+        let err = DaemonConfig::from_toml_str(bad_threshold).unwrap_err();
+        assert!(err.to_string().contains("threshold is required"));
+
+        let unknown_field = r#"
+[server]
+unknown_option = true
+"#;
+        assert!(DaemonConfig::from_toml_str(unknown_field).is_err());
     }
 
     #[test]

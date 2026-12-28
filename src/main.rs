@@ -1,33 +1,61 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use clap::Parser;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use snared::allowlist::Allowlist;
-use snared::config::DaemonConfig;
+use snared::config::{DaemonConfig, LogFormat, DEFAULT_CONFIG_PATH};
 use snared::dedupe::DedupeCache;
 use snared::nft::{NftTarget, SubprocessNftExecutor};
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "snared",
+    version,
+    about = "Ultra-lightweight local IP ban daemon for Linux (nftables)"
+)]
+struct Cli {
+    /// Path to the TOML configuration file.
+    #[arg(short, long, env = "SNARED_CONFIG", default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+
+    /// Validate the configuration file and exit without starting the daemon.
+    #[arg(long)]
+    check_config: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("snared=info")),
-        )
-        .with_target(false)
-        .init();
+    let cli = Cli::parse();
 
-    let config = match DaemonConfig::from_env() {
+    let config = match DaemonConfig::from_file(&cli.config) {
         Ok(cfg) => cfg,
         Err(err) => {
-            error!(error = %err, "failed to load configuration");
+            eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
+
+    if cli.check_config {
+        println!(
+            "Configuration valid: {} (socket={}, mode={:04o}, table=inet {}, profiles={}, allowlist={})",
+            cli.config.display(),
+            config.socket_path.display(),
+            config.socket_mode,
+            config.nft_table,
+            config.policy.profiles.len(),
+            config.allowlist.len(),
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    init_tracing(&config);
 
     let listener = match bind_unix_socket(&config.socket_path, config.socket_mode) {
         Ok(listener) => listener,
@@ -43,11 +71,13 @@ async fn main() -> ExitCode {
     };
 
     info!(
+        config = %cli.config.display(),
         socket = %config.socket_path.display(),
         mode = format_args!("{:04o}", config.socket_mode),
         table = %config.nft_table,
         set_v4 = %config.nft_set_v4,
         set_v6 = %config.nft_set_v6,
+        default_profile = %config.policy.default_profile,
         ban_ttl_secs = config.ban_ttl.as_secs(),
         dedupe_cooldown_secs = config.dedupe_cooldown.as_secs(),
         allowlist_entries = config.allowlist.len(),
@@ -98,6 +128,28 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(error = %err, "Unix socket server exited with error");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_tracing(config: &DaemonConfig) {
+    let default_directive = format!("snared={}", config.logging.level);
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_directive));
+
+    match config.logging.format {
+        LogFormat::Pretty => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .init();
+        }
+        LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .json()
+                .with_target(false)
+                .init();
         }
     }
 }

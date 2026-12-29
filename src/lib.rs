@@ -2,6 +2,7 @@ pub mod allowlist;
 pub mod cli;
 pub mod config;
 pub mod dedupe;
+pub mod netlink;
 pub mod nft;
 pub mod policy;
 pub mod server;

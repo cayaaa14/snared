@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,10 @@ use tokio::sync::{mpsc, oneshot};
 use snared::allowlist::Allowlist;
 use snared::config::{PolicyConfig, PolicyMode, PolicyProfile};
 use snared::dedupe::DedupeCache;
-use snared::nft::{bootstrap_nftables, NftError, NftExecutor, NftTarget, SubprocessNftExecutor};
+use snared::netlink::{NetlinkBackend, NetlinkBatch, NetlinkTransport};
+use snared::nft::{
+    bootstrap_nftables, NftCliBackend, NftError, NftExecutor, NftTarget, SubprocessNftExecutor,
+};
 use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
@@ -80,9 +84,10 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
 
     let (tx, rx) = mpsc::channel(64);
     let executor = Arc::new(MockNftExecutor::default());
+    let backend = Arc::new(NftCliBackend::with_executor(Arc::clone(&executor)));
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
-        Arc::clone(&executor),
+        backend,
         BatchWorkerConfig {
             max_batch_size: 16,
             flush_interval: Duration::from_millis(40),
@@ -243,9 +248,10 @@ async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
 
     let (tx, rx) = mpsc::channel(64);
     let executor = Arc::new(MockNftExecutor::default());
+    let backend = Arc::new(NftCliBackend::with_executor(Arc::clone(&executor)));
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
-        Arc::clone(&executor),
+        backend,
         BatchWorkerConfig {
             max_batch_size: 16,
             flush_interval: Duration::from_millis(20),
@@ -340,6 +346,115 @@ async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
     assert!(combined.contains("198.51.100.20 timeout 1800s"));
     assert!(combined.contains("203.0.113.50 timeout 3600s"));
     assert!(combined.contains("203.0.113.50 timeout 86400s"));
+}
+
+#[tokio::test]
+async fn netlink_backend_batches_dual_stack_bans_over_unix_socket() {
+    #[derive(Default)]
+    struct MockNetlinkTransport(Mutex<Vec<NetlinkBatch>>);
+
+    impl NetlinkTransport for MockNetlinkTransport {
+        fn send_batch(&self, batch: &NetlinkBatch) -> Result<(), NftError> {
+            self.0.lock().unwrap().push(batch.clone());
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("snared-nl.sock");
+    let listener = bind_unix_socket(&sock_path, 0o660).unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "instant".to_string(),
+        PolicyProfile {
+            mode: PolicyMode::Instant,
+            ban_ttl: Duration::from_secs(1800),
+            threshold: None,
+            window: None,
+            escalations: Vec::new(),
+        },
+    );
+    let policy_cfg = PolicyConfig {
+        default_profile: "instant".to_string(),
+        profiles,
+        routes: BTreeMap::new(),
+    };
+
+    let (tx, rx) = mpsc::channel(32);
+    let transport = Arc::new(MockNetlinkTransport::default());
+    let backend = Arc::new(NetlinkBackend::with_transport(Arc::clone(&transport)));
+    let worker_handle = tokio::spawn(run_batch_worker(
+        rx,
+        backend,
+        BatchWorkerConfig {
+            max_batch_size: 8,
+            flush_interval: Duration::from_millis(30),
+            target: NftTarget {
+                table: "snared".to_string(),
+                chain: "input".to_string(),
+                set_v4: "blocked_v4".to_string(),
+                set_v6: "blocked_v6".to_string(),
+            },
+        },
+    ));
+
+    let state = AppState {
+        allowlist: Arc::new(Allowlist::default()),
+        dedupe: Arc::new(DedupeCache::new(Duration::from_secs(30), 1024)),
+        policy: Arc::new(PolicyEngine::new(policy_cfg, 1024)),
+        tx,
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_sock = sock_path.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_unix(listener, server_sock, build_router(state), async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    assert_eq!(
+        send_unix_request(
+            &sock_path,
+            "/trap",
+            Some("198.51.100.77"),
+            Some("/.env"),
+            None,
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send_unix_request(
+            &sock_path,
+            "/trap",
+            Some("2001:db8::99"),
+            Some("/.env"),
+            None,
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    worker_handle.await.unwrap();
+
+    let batches = transport.0.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    let bytes = &batches[0].bytes;
+    assert!(bytes
+        .windows(4)
+        .any(|w| w == Ipv4Addr::new(198, 51, 100, 77).octets()));
+    assert!(bytes
+        .windows(16)
+        .any(|w| w == "2001:db8::99".parse::<Ipv6Addr>().unwrap().octets()));
+    assert!(bytes
+        .windows(8)
+        .any(|w| w == (1800u64 * 1000).to_be_bytes()));
 }
 
 #[tokio::test]

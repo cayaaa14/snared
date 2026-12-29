@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
@@ -13,8 +14,10 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 use snared::allowlist::Allowlist;
+use snared::config::{PolicyConfig, PolicyMode, PolicyProfile};
 use snared::dedupe::DedupeCache;
 use snared::nft::{bootstrap_nftables, NftError, NftExecutor, NftTarget, SubprocessNftExecutor};
+use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
@@ -38,6 +41,7 @@ async fn send_unix_request(
     uri: &str,
     real_ip: Option<&str>,
     original_uri: Option<&str>,
+    profile: Option<&str>,
 ) -> StatusCode {
     let stream = UnixStream::connect(socket_path).await.unwrap();
     let io = TokioIo::new(stream);
@@ -55,6 +59,9 @@ async fn send_unix_request(
     }
     if let Some(orig) = original_uri {
         req = req.header("X-Original-URI", orig);
+    }
+    if let Some(prof) = profile {
+        req = req.header("X-Snared-Profile", prof);
     }
     let req = req.body(Empty::<Bytes>::new()).unwrap();
 
@@ -94,8 +101,8 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
             "2001:db8:cafe::/48".parse().unwrap(),
         ])),
         dedupe: Arc::new(DedupeCache::new(Duration::from_secs(30), 1024)),
+        policy: Arc::new(PolicyEngine::new(PolicyConfig::default(), 1024)),
         tx,
-        ban_ttl: Duration::from_secs(3600),
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -110,13 +117,13 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
 
     // 1. Health endpoint
     assert_eq!(
-        send_unix_request(&sock_path, "/healthz", None, None).await,
+        send_unix_request(&sock_path, "/healthz", None, None, None).await,
         StatusCode::OK
     );
 
     // 2. Invalid / injection X-Real-IP headers are rejected
     assert_eq!(
-        send_unix_request(&sock_path, "/_honeypot", None, Some("/.env")).await,
+        send_unix_request(&sock_path, "/_honeypot", None, Some("/.env"), None).await,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
@@ -124,7 +131,8 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
             &sock_path,
             "/_honeypot",
             Some("203.0.113.1; flush ruleset"),
-            Some("/.env")
+            Some("/.env"),
+            None,
         )
         .await,
         StatusCode::BAD_REQUEST
@@ -144,7 +152,8 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
                 &sock_path,
                 "/_honeypot",
                 Some(allowed_ip),
-                Some("/wp-login.php")
+                Some("/wp-login.php"),
+                None,
             )
             .await,
             StatusCode::NO_CONTENT
@@ -158,7 +167,8 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
                 &sock_path,
                 "/_honeypot",
                 Some("203.0.113.99"),
-                Some("/.git/config")
+                Some("/.git/config"),
+                None,
             )
             .await,
             StatusCode::NO_CONTENT
@@ -169,7 +179,8 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
             &sock_path,
             "/_honeypot",
             Some("2001:db8:dead::42"),
-            Some("/.env")
+            Some("/.env"),
+            None,
         )
         .await,
         StatusCode::NO_CONTENT
@@ -195,6 +206,140 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
     assert!(!combined.contains("127.0.0.1"));
     assert!(!combined.contains("10.1.2.3"));
     assert!(!combined.contains("::1"));
+}
+
+#[tokio::test]
+async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("snared-policy.sock");
+    let listener = bind_unix_socket(&sock_path, 0o660).unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "instant".to_string(),
+        PolicyProfile {
+            mode: PolicyMode::Instant,
+            ban_ttl: Duration::from_secs(3600),
+            threshold: None,
+            window: None,
+            escalations: vec![Duration::from_secs(3600), Duration::from_secs(86_400)],
+        },
+    );
+    profiles.insert(
+        "bruteforce".to_string(),
+        PolicyProfile {
+            mode: PolicyMode::Threshold,
+            ban_ttl: Duration::from_secs(900),
+            threshold: Some(3),
+            window: Some(Duration::from_secs(60)),
+            escalations: vec![Duration::from_secs(1800), Duration::from_secs(86_400)],
+        },
+    );
+    let policy_cfg = PolicyConfig {
+        default_profile: "instant".to_string(),
+        profiles,
+        routes: BTreeMap::new(),
+    };
+
+    let (tx, rx) = mpsc::channel(64);
+    let executor = Arc::new(MockNftExecutor::default());
+    let worker_handle = tokio::spawn(run_batch_worker(
+        rx,
+        Arc::clone(&executor),
+        BatchWorkerConfig {
+            max_batch_size: 16,
+            flush_interval: Duration::from_millis(20),
+            target: NftTarget {
+                table: "snared".to_string(),
+                chain: "input".to_string(),
+                set_v4: "blocked_v4".to_string(),
+                set_v6: "blocked_v6".to_string(),
+            },
+        },
+    ));
+
+    // Disable dedupe cooldown (0s) so we can verify repeat-offender escalation immediately
+    let state = AppState {
+        allowlist: Arc::new(Allowlist::default()),
+        dedupe: Arc::new(DedupeCache::new(Duration::ZERO, 1024)),
+        policy: Arc::new(PolicyEngine::new(policy_cfg, 1024)),
+        tx,
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_sock = sock_path.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_unix(listener, server_sock, build_router(state), async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Threshold profile: 2 hits for 198.51.100.10 should NOT trigger a ban
+    for _ in 0..2 {
+        assert_eq!(
+            send_unix_request(
+                &sock_path,
+                "/login",
+                Some("198.51.100.10"),
+                Some("/login"),
+                Some("bruteforce"),
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // Threshold profile: 3 hits for 198.51.100.20 triggers a 1800s ban
+    for _ in 0..3 {
+        assert_eq!(
+            send_unix_request(
+                &sock_path,
+                "/login",
+                Some("198.51.100.20"),
+                Some("/login"),
+                Some("bruteforce"),
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // Instant profile: 2 offenses for 203.0.113.50 escalate from 3600s to 86400s
+    assert_eq!(
+        send_unix_request(
+            &sock_path,
+            "/trap",
+            Some("203.0.113.50"),
+            Some("/.env"),
+            Some("instant"),
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        send_unix_request(
+            &sock_path,
+            "/trap",
+            Some("203.0.113.50"),
+            Some("/.env"),
+            Some("instant"),
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    worker_handle.await.unwrap();
+
+    let combined = executor.scripts.lock().unwrap().join("\n");
+    assert!(!combined.contains("198.51.100.10"));
+    assert!(combined.contains("198.51.100.20 timeout 1800s"));
+    assert!(combined.contains("203.0.113.50 timeout 3600s"));
+    assert!(combined.contains("203.0.113.50 timeout 86400s"));
 }
 
 #[tokio::test]

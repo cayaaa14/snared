@@ -21,6 +21,50 @@ impl DedupeCache {
         }
     }
 
+    /// Returns `true` if `ip` is currently suppressed within the cooldown window.
+    pub fn is_in_cooldown(&self, ip: IpAddr) -> bool {
+        self.is_in_cooldown_at(ip, Instant::now())
+    }
+
+    pub fn is_in_cooldown_at(&self, ip: IpAddr, now: Instant) -> bool {
+        if self.cooldown.is_zero() {
+            return false;
+        }
+        let map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(&ip)
+            .is_some_and(|&last_seen| now.saturating_duration_since(last_seen) < self.cooldown)
+    }
+
+    /// Records `ip` as freshly banned in the cooldown cache.
+    pub fn record(&self, ip: IpAddr) {
+        self.record_at(ip, Instant::now());
+    }
+
+    pub fn record_at(&self, ip: IpAddr, now: Instant) {
+        if self.cooldown.is_zero() {
+            return;
+        }
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if map.len() >= self.max_entries && !map.contains_key(&ip) {
+            map.retain(|_, &mut ts| now.saturating_duration_since(ts) < self.cooldown);
+
+            if map.len() >= self.max_entries {
+                if let Some((&oldest_ip, _)) = map.iter().min_by_key(|(_, ts)| *ts) {
+                    map.remove(&oldest_ip);
+                }
+            }
+        }
+
+        map.insert(ip, now);
+    }
+
     /// Returns `true` if `ip` should be enqueued for banning, recording `now`.
     /// Returns `false` if `ip` was already enqueued within the cooldown window.
     pub fn should_enqueue(&self, ip: IpAddr) -> bool {

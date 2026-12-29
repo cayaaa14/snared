@@ -13,6 +13,7 @@ use snared::cli::{run_subcommand, Command};
 use snared::config::{DaemonConfig, LogFormat, DEFAULT_CONFIG_PATH};
 use snared::dedupe::DedupeCache;
 use snared::nft::{bootstrap_nftables, NftTarget, SubprocessNftExecutor};
+use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
@@ -144,6 +145,7 @@ async fn main() -> ExitCode {
         set_v6 = %config.nft_set_v6,
         auto_bootstrap = config.nft_auto_bootstrap,
         default_profile = %config.policy.default_profile,
+        profiles = config.policy.profiles.len(),
         ban_ttl_secs = config.ban_ttl.as_secs(),
         dedupe_cooldown_secs = config.dedupe_cooldown.as_secs(),
         allowlist_entries = config.allowlist.len(),
@@ -165,8 +167,8 @@ async fn main() -> ExitCode {
             config.dedupe_cooldown,
             config.dedupe_max_entries,
         )),
+        policy: Arc::new(PolicyEngine::new(config.policy, config.dedupe_max_entries)),
         tx,
-        ban_ttl: config.ban_ttl,
     };
 
     let app = build_router(state);

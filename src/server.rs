@@ -4,7 +4,6 @@ use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,9 +17,11 @@ use tracing::{debug, error, info, warn};
 use crate::allowlist::{normalize_ip, Allowlist};
 use crate::dedupe::DedupeCache;
 use crate::nft::BanEntry;
+use crate::policy::{PolicyDecision, PolicyEngine};
 
 pub const HEADER_REAL_IP: &str = "x-real-ip";
 pub const HEADER_ORIGINAL_URI: &str = "x-original-uri";
+pub const HEADER_PROFILE: &str = "x-snared-profile";
 const MAX_LOGGED_URI_LEN: usize = 256;
 
 /// Shared state for the Axum HTTP server.
@@ -28,8 +29,8 @@ const MAX_LOGGED_URI_LEN: usize = 256;
 pub struct AppState {
     pub allowlist: Arc<Allowlist>,
     pub dedupe: Arc<DedupeCache>,
+    pub policy: Arc<PolicyEngine>,
     pub tx: mpsc::Sender<BanEntry>,
-    pub ban_ttl: Duration,
 }
 
 /// Builds the Axum router for the Unix domain socket listener.
@@ -53,8 +54,9 @@ async fn clear_ip_state(
         return StatusCode::BAD_REQUEST;
     };
     let ip = normalize_ip(parsed);
-    let cleared = state.dedupe.remove(ip);
-    info!(%ip, cleared, "cleared local dedup state via control socket");
+    let dedupe_cleared = state.dedupe.remove(ip);
+    state.policy.clear_ip(ip);
+    info!(%ip, dedupe_cleared, "cleared local dedup and policy state via control socket");
     StatusCode::NO_CONTENT
 }
 
@@ -74,30 +76,64 @@ async fn handle_ban_signal(State(state): State<AppState>, headers: HeaderMap) ->
         return StatusCode::NO_CONTENT;
     }
 
-    if !state.dedupe.should_enqueue(ip) {
+    if state.dedupe.is_in_cooldown(ip) {
         debug!(%ip, uri = %original_uri, "suppressed duplicate ban signal within cooldown");
         return StatusCode::NO_CONTENT;
     }
 
-    let entry = BanEntry {
-        ip,
-        ttl: state.ban_ttl,
+    let requested_profile = headers
+        .get(HEADER_PROFILE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let route_hint = if original_uri == "-" || original_uri == "<non-ascii>" {
+        None
+    } else {
+        Some(original_uri.as_str())
     };
 
-    match state.tx.try_send(entry) {
-        Ok(()) => {
-            info!(
+    match state.policy.evaluate(ip, requested_profile, route_hint) {
+        PolicyDecision::StrikeRecorded {
+            profile,
+            strikes,
+            max_strikes,
+        } => {
+            debug!(
                 %ip,
+                %profile,
+                strikes,
+                max_strikes,
                 uri = %original_uri,
-                ttl_secs = state.ban_ttl.as_secs(),
-                "enqueued IP ban"
+                "recorded strike under threshold policy"
             );
         }
-        Err(TrySendError::Full(_)) => {
-            warn!(%ip, uri = %original_uri, "ban worker channel full; dropping ban signal");
-        }
-        Err(TrySendError::Closed(_)) => {
-            error!(%ip, uri = %original_uri, "ban worker channel closed");
+        PolicyDecision::Ban {
+            profile,
+            ttl,
+            offense_count,
+        } => {
+            state.dedupe.record(ip);
+            let entry = BanEntry { ip, ttl };
+
+            match state.tx.try_send(entry) {
+                Ok(()) => {
+                    info!(
+                        %ip,
+                        %profile,
+                        offense_count,
+                        uri = %original_uri,
+                        ttl_secs = ttl.as_secs(),
+                        "enqueued IP ban"
+                    );
+                }
+                Err(TrySendError::Full(_)) => {
+                    warn!(%ip, %profile, uri = %original_uri, "ban worker channel full; dropping ban signal");
+                }
+                Err(TrySendError::Closed(_)) => {
+                    error!(%ip, %profile, uri = %original_uri, "ban worker channel closed");
+                }
+            }
         }
     }
 

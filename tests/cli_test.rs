@@ -8,7 +8,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use snared::allowlist::Allowlist;
 use snared::cli::{clear_daemon_state, StateClearOutcome};
+use snared::config::PolicyConfig;
 use snared::dedupe::DedupeCache;
+use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 
 #[test]
@@ -155,8 +157,8 @@ async fn unban_clears_live_daemon_dedupe_state_over_unix_socket() {
     let state = AppState {
         allowlist: Arc::new(Allowlist::default()),
         dedupe: Arc::clone(&dedupe),
+        policy: Arc::new(PolicyEngine::new(PolicyConfig::default(), 1024)),
         tx,
-        ban_ttl: Duration::from_secs(3600),
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

@@ -266,8 +266,10 @@ impl Default for RawPolicyConfig {
 struct RawPolicyProfile {
     mode: PolicyMode,
     ban_ttl: String,
+    #[serde(alias = "max_strikes")]
     threshold: Option<u32>,
     window: Option<String>,
+    window_secs: Option<u64>,
     #[serde(default)]
     escalations: Vec<String>,
 }
@@ -426,9 +428,12 @@ fn validate_policy(raw: RawPolicyConfig) -> Result<PolicyConfig, ConfigError> {
 
             let (threshold, window) = match profile.mode {
                 PolicyMode::Instant => {
-                    if profile.threshold.is_some() || profile.window.is_some() {
+                    if profile.threshold.is_some()
+                        || profile.window.is_some()
+                        || profile.window_secs.is_some()
+                    {
                         return Err(ConfigError::new(format!(
-                            "policy.profiles.{trimmed_name}: 'threshold' and 'window' are only valid when mode = \"threshold\""
+                            "policy.profiles.{trimmed_name}: 'threshold'/'max_strikes' and 'window'/'window_secs' are only valid when mode = \"threshold\""
                         )));
                     }
                     (None, None)
@@ -444,15 +449,28 @@ fn validate_policy(raw: RawPolicyConfig) -> Result<PolicyConfig, ConfigError> {
                             "policy.profiles.{trimmed_name}.threshold must be at least 1"
                         )));
                     }
-                    let raw_window = profile.window.as_deref().ok_or_else(|| {
-                        ConfigError::new(format!(
-                            "policy.profiles.{trimmed_name}.window is required when mode = \"threshold\""
-                        ))
-                    })?;
-                    let window = parse_nonzero_duration(
-                        &format!("policy.profiles.{trimmed_name}.window"),
-                        raw_window,
-                    )?;
+                    let window = match (profile.window.as_deref(), profile.window_secs) {
+                        (Some(_), Some(_)) => {
+                            return Err(ConfigError::new(format!(
+                                "policy.profiles.{trimmed_name}: specify either 'window' or 'window_secs', not both"
+                            )));
+                        }
+                        (Some(raw_window), None) => parse_nonzero_duration(
+                            &format!("policy.profiles.{trimmed_name}.window"),
+                            raw_window,
+                        )?,
+                        (None, Some(0)) => {
+                            return Err(ConfigError::new(format!(
+                                "policy.profiles.{trimmed_name}.window_secs must be greater than 0"
+                            )));
+                        }
+                        (None, Some(secs)) => Duration::from_secs(secs),
+                        (None, None) => {
+                            return Err(ConfigError::new(format!(
+                                "policy.profiles.{trimmed_name}.window (or window_secs) is required when mode = \"threshold\""
+                            )));
+                        }
+                    };
                     (Some(threshold), Some(window))
                 }
             };
@@ -837,5 +855,27 @@ unknown_option = true
         assert!(validate_nft_identifier("set", "blocked_v4").is_ok());
         assert!(validate_nft_identifier("table", "snared; flush ruleset").is_err());
         assert!(validate_nft_identifier("table", "").is_err());
+    }
+
+    #[test]
+    fn supports_max_strikes_and_window_secs_aliases() {
+        let cfg = DaemonConfig::from_toml_str(
+            r#"
+[policy]
+default_profile = "login"
+
+[policy.profiles.login]
+mode = "threshold"
+max_strikes = 5
+window_secs = 900
+ban_ttl = "1h"
+escalations = ["1h", "24h", "7d"]
+"#,
+        )
+        .unwrap();
+        let login = &cfg.policy.profiles["login"];
+        assert_eq!(login.threshold, Some(5));
+        assert_eq!(login.window, Some(Duration::from_secs(900)));
+        assert_eq!(login.escalations.len(), 3);
     }
 }

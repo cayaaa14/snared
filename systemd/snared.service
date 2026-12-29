@@ -17,6 +17,8 @@ RestartSec=2s
 ConfigurationDirectory=snared
 RuntimeDirectory=snared
 RuntimeDirectoryMode=0750
+StateDirectory=snared
+StateDirectoryMode=0750
 UMask=0007
 
 # Least-privilege capability model: only CAP_NET_ADMIN for nftables enforcement

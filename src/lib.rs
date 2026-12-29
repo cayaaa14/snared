@@ -5,6 +5,7 @@ pub mod dedupe;
 pub mod metrics;
 pub mod netlink;
 pub mod nft;
+pub mod persistence;
 pub mod policy;
 pub mod server;
 pub mod webhook;

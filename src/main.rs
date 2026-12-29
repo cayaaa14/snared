@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use snared::allowlist::Allowlist;
@@ -15,6 +15,9 @@ use snared::dedupe::DedupeCache;
 use snared::metrics::{serve_metrics_tcp, serve_metrics_unix, Metrics};
 use snared::netlink::NetlinkBackend;
 use snared::nft::{FirewallBackend, NftCliBackend, NftTarget, SubprocessNftExecutor};
+use snared::persistence::{
+    restore_persisted_bans, run_periodic_snapshot_worker, snapshot_active_bans,
+};
 use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 use snared::webhook::{run_webhook_worker, HttpWebhookTransport};
@@ -59,7 +62,7 @@ async fn main() -> ExitCode {
 
     if cli.check_config {
         println!(
-            "Configuration valid: {} (socket={}, mode={:04o}, backend={}, table=inet {}, chain={}, auto_bootstrap={}, metrics={}, webhook={}, profiles={}, allowlist={})",
+            "Configuration valid: {} (socket={}, mode={:04o}, backend={}, table=inet {}, chain={}, auto_bootstrap={}, metrics={}, webhook={}, persistence={}, profiles={}, allowlist={})",
             cli.config.display(),
             config.socket_path.display(),
             config.socket_mode,
@@ -69,6 +72,7 @@ async fn main() -> ExitCode {
             config.nft_auto_bootstrap,
             config.metrics.enabled,
             config.webhook.enabled,
+            config.persistence.enabled,
             config.policy.profiles.len(),
             config.allowlist.len(),
         );
@@ -135,6 +139,47 @@ async fn main() -> ExitCode {
         );
     }
 
+    let allowlist = Arc::new(Allowlist::new(config.allowlist.clone()));
+    let snapshot_executor = Arc::new(SubprocessNftExecutor::new(
+        config.nft_binary.clone(),
+        config.nft_timeout,
+    ));
+
+    if config.persistence.enabled {
+        match restore_persisted_bans(
+            backend.as_ref(),
+            &nft_target,
+            allowlist.as_ref(),
+            &config.persistence.state_path,
+            config.batch_max_size,
+        )
+        .await
+        {
+            Ok(stats) if stats.state_file_missing => {
+                info!(
+                    path = %config.persistence.state_path.display(),
+                    "ban state persistence enabled; no existing state file found on startup"
+                );
+            }
+            Ok(stats) => {
+                info!(
+                    path = %config.persistence.state_path.display(),
+                    restored = stats.restored,
+                    skipped_expired = stats.skipped_expired,
+                    skipped_allowlisted = stats.skipped_allowlisted,
+                    "restored persisted bans into nftables"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    path = %config.persistence.state_path.display(),
+                    error = %err,
+                    "failed to restore persisted ban state on startup; continuing with empty state"
+                );
+            }
+        }
+    }
+
     let listener = match bind_unix_socket(&config.socket_path, config.socket_mode) {
         Ok(listener) => listener,
         Err(err) => {
@@ -197,6 +242,24 @@ async fn main() -> ExitCode {
         None
     };
 
+    // Optional periodic ban state snapshot worker
+    if config.persistence.enabled {
+        if let Some(interval) = config.persistence.snapshot_interval {
+            let exec = Arc::clone(&snapshot_executor);
+            let target = nft_target.clone();
+            let path = config.persistence.state_path.clone();
+            let rx = shutdown_rx.clone();
+            info!(
+                path = %path.display(),
+                interval_secs = interval.as_secs(),
+                "periodic ban state snapshot worker enabled"
+            );
+            aux_handles.push(tokio::spawn(run_periodic_snapshot_worker(
+                exec, target, path, interval, rx,
+            )));
+        }
+    }
+
     info!(
         config = %cli.config.display(),
         socket = %config.socket_path.display(),
@@ -209,6 +272,7 @@ async fn main() -> ExitCode {
         auto_bootstrap = config.nft_auto_bootstrap,
         metrics_enabled = config.metrics.enabled,
         webhook_enabled = config.webhook.enabled,
+        persistence_enabled = config.persistence.enabled,
         default_profile = %config.policy.default_profile,
         profiles = config.policy.profiles.len(),
         ban_ttl_secs = config.ban_ttl.as_secs(),
@@ -222,7 +286,7 @@ async fn main() -> ExitCode {
     let worker_config = BatchWorkerConfig {
         max_batch_size: config.batch_max_size,
         flush_interval: config.batch_flush_interval,
-        target: nft_target,
+        target: nft_target.clone(),
     };
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
@@ -232,7 +296,7 @@ async fn main() -> ExitCode {
     ));
 
     let state = AppState {
-        allowlist: Arc::new(Allowlist::new(config.allowlist)),
+        allowlist,
         dedupe: Arc::new(DedupeCache::new(
             config.dedupe_cooldown,
             config.dedupe_max_entries,
@@ -257,6 +321,32 @@ async fn main() -> ExitCode {
     }
     for handle in aux_handles {
         let _ = handle.await;
+    }
+
+    if config.persistence.enabled {
+        match snapshot_active_bans(
+            snapshot_executor.as_ref(),
+            &nft_target,
+            &config.persistence.state_path,
+        )
+        .await
+        {
+            Ok(stats) => {
+                info!(
+                    path = %config.persistence.state_path.display(),
+                    saved = stats.saved,
+                    skipped_no_expiry = stats.skipped_no_expiry,
+                    "saved final ban state snapshot on shutdown"
+                );
+            }
+            Err(err) => {
+                error!(
+                    path = %config.persistence.state_path.display(),
+                    error = %err,
+                    "failed to save ban state snapshot on shutdown"
+                );
+            }
+        }
     }
 
     match serve_result {

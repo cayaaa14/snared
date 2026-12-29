@@ -99,3 +99,11 @@ url = ""
 rate_limit_max = 10
 rate_limit_window = "60s"
 timeout = "5s"
+
+[persistence]
+# Optional ban state persistence across daemon restarts and server reboots (disabled by default).
+enabled = false
+# Local JSON state file for snapshotted active bans and expiration timestamps.
+state_path = "/var/lib/snared/state.json"
+# Periodic snapshot interval (set to "0s" to snapshot only on graceful SIGTERM/SIGINT).
+snapshot_interval = "5m"

@@ -201,6 +201,28 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Optional ban state persistence configuration (`[persistence]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistenceConfig {
+    /// Whether persisting and restoring active bans across restarts is enabled.
+    pub enabled: bool,
+    /// Path to the JSON state snapshot file (default: `/var/lib/snared/state.json`).
+    pub state_path: PathBuf,
+    /// Optional periodic snapshot interval (`None` disables periodic snapshots;
+    /// graceful shutdown snapshots still run when `enabled = true`).
+    pub snapshot_interval: Option<Duration>,
+}
+
+impl Default for PersistenceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_path: PathBuf::from("/var/lib/snared/state.json"),
+            snapshot_interval: Some(Duration::from_secs(300)),
+        }
+    }
+}
+
 /// Validated runtime configuration for the `snared` daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -246,6 +268,8 @@ pub struct DaemonConfig {
     pub metrics: MetricsConfig,
     /// Optional rate-limited webhook alert notifier configuration.
     pub webhook: WebhookConfig,
+    /// Optional ban state persistence across restarts.
+    pub persistence: PersistenceConfig,
 }
 
 impl Default for DaemonConfig {
@@ -274,6 +298,7 @@ impl Default for DaemonConfig {
             logging: LoggingConfig::default(),
             metrics: MetricsConfig::default(),
             webhook: WebhookConfig::default(),
+            persistence: PersistenceConfig::default(),
         }
     }
 }
@@ -288,6 +313,7 @@ struct RawConfig {
     logging: RawLoggingConfig,
     metrics: RawMetricsConfig,
     webhook: RawWebhookConfig,
+    persistence: RawPersistenceConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -438,6 +464,24 @@ impl Default for RawWebhookConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPersistenceConfig {
+    enabled: bool,
+    state_path: PathBuf,
+    snapshot_interval: String,
+}
+
+impl Default for RawPersistenceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_path: PathBuf::from("/var/lib/snared/state.json"),
+            snapshot_interval: "5m".to_string(),
+        }
+    }
+}
+
 impl Default for RawLoggingConfig {
     fn default() -> Self {
         Self {
@@ -529,6 +573,9 @@ impl DaemonConfig {
         // [webhook]
         let webhook = validate_webhook(raw.webhook)?;
 
+        // [persistence]
+        let persistence = validate_persistence(raw.persistence)?;
+
         Ok(Self {
             socket_path: raw.server.socket_path,
             socket_mode,
@@ -551,6 +598,7 @@ impl DaemonConfig {
             logging,
             metrics,
             webhook,
+            persistence,
         })
     }
 }
@@ -715,6 +763,34 @@ fn validate_logging(raw: RawLoggingConfig) -> Result<LoggingConfig, ConfigError>
     };
 
     Ok(LoggingConfig { level, format })
+}
+
+fn validate_persistence(raw: RawPersistenceConfig) -> Result<PersistenceConfig, ConfigError> {
+    if raw.state_path.as_os_str().is_empty() {
+        return Err(ConfigError::new("persistence.state_path must not be empty"));
+    }
+
+    let trimmed = raw.snapshot_interval.trim();
+    let snapshot_interval = if trimmed.is_empty() || trimmed == "0" || trimmed == "0s" {
+        None
+    } else {
+        let dur = parse_duration("persistence.snapshot_interval", trimmed)?;
+        if dur.is_zero() {
+            None
+        } else if dur < Duration::from_secs(1) {
+            return Err(ConfigError::new(
+                "persistence.snapshot_interval must be at least 1s (or \"0s\" to disable periodic snapshots)",
+            ));
+        } else {
+            Some(dur)
+        }
+    };
+
+    Ok(PersistenceConfig {
+        enabled: raw.enabled,
+        state_path: raw.state_path,
+        snapshot_interval,
+    })
 }
 
 /// Parses an octal Unix socket permission mode (e.g. `"0660"`, `"660"`, `"0o660"`).
@@ -1183,6 +1259,54 @@ timeout = "3s"
 enabled = true
 provider = "telegram"
 url = "https://api.telegram.org/botTEST/sendMessage"
+"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_persistence_config_defaults_and_overrides() {
+        let default_cfg = DaemonConfig::from_toml_str("").unwrap();
+        assert!(!default_cfg.persistence.enabled);
+        assert_eq!(
+            default_cfg.persistence.state_path,
+            PathBuf::from("/var/lib/snared/state.json")
+        );
+        assert_eq!(
+            default_cfg.persistence.snapshot_interval,
+            Some(Duration::from_secs(300))
+        );
+
+        let custom_cfg = DaemonConfig::from_toml_str(
+            r#"
+[persistence]
+enabled = true
+state_path = "/tmp/snared-state.json"
+snapshot_interval = "0s"
+"#,
+        )
+        .unwrap();
+        assert!(custom_cfg.persistence.enabled);
+        assert_eq!(
+            custom_cfg.persistence.state_path,
+            PathBuf::from("/tmp/snared-state.json")
+        );
+        assert_eq!(custom_cfg.persistence.snapshot_interval, None);
+
+        assert!(DaemonConfig::from_toml_str(
+            r#"
+[persistence]
+enabled = true
+state_path = ""
+"#
+        )
+        .is_err());
+
+        assert!(DaemonConfig::from_toml_str(
+            r#"
+[persistence]
+enabled = true
+snapshot_interval = "500ms"
 "#
         )
         .is_err());

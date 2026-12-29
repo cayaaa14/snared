@@ -1,0 +1,79 @@
+# =============================================================================
+# snared — Traefik v3 Dynamic Configuration (Honeypot Router)
+# =============================================================================
+#
+# How this works:
+#   - High-priority router (`priority: 1000`) intercepts anchored honeypot paths
+#     before your normal application routers (`priority` default).
+#   - Explicitly excludes `/.well-known/` to prevent ACME / OIDC false positives.
+#   - Traefik automatically sets `X-Real-IP` from the authenticated TCP peer IP
+#     (or `forwardedHeaders.trustedIPs` in `traefik.yml`).
+#   - Because Traefik HTTP services target TCP URLs while `snared` listens on
+#     `/run/snared/snared.sock`, pair this config with the loopback-only
+#     `snared-tcp-bridge.service` (`127.0.0.1:9109` -> `/run/snared/snared.sock`).
+#   - `snared` responds `204 No Content` in microseconds and bans the client IP
+#     in `nftables`.
+# =============================================================================
+
+http:
+  routers:
+    snared-honeypot:
+      entryPoints:
+        - websecure
+      priority: 1000
+      # Match anchored sensitive paths while exempting `/.well-known/`.
+      # Note: Traefik's `PathRegexp` uses Go RE2 syntax.
+      rule: >-
+        !PathPrefix(`/.well-known/`) && (
+          PathRegexp(`(?i)^/\.env(\.|$)`) ||
+          PathRegexp(`(?i)^/\.(git|hg|svn|aws|docker|ssh)(/|$)`) ||
+          PathRegexp(`(?i)^/\.ht(access|passwd)$`) ||
+          PathRegexp(`(?i)^/(wp-login|xmlrpc)\.php$`) ||
+          PathRegexp(`(?i)^/(wp-admin|wp-includes|wordpress)(/|$)`) ||
+          PathRegexp(`(?i)^/(phpmyadmin|pma|adminer(\.php)?)(/|$)`) ||
+          PathRegexp(`(?i)^/(cgi-bin|vendor/phpunit)(/|$)`) ||
+          PathRegexp(`(?i)^/actuator/(env|heapdump|gateway)(/|$)`)
+        )
+      middlewares:
+        - snared-headers
+      service: snared-service
+      tls: {}
+
+    # Example normal application router (lower priority than snared-honeypot)
+    app:
+      entryPoints:
+        - websecure
+      rule: "Host(`example.com`)"
+      service: app-service
+      tls: {}
+
+  middlewares:
+    snared-headers:
+      headers:
+        customRequestHeaders:
+          X-Snared-Profile: "instant"
+          # Ensure clients cannot inject a spoofed profile or misleading URI.
+          X-Original-URI: "/_honeypot_trap"
+
+  serversTransports:
+    snared-transport:
+      forwardingTimeouts:
+        dialTimeout: 200ms
+        responseHeaderTimeout: 200ms
+
+  services:
+    snared-service:
+      loadBalancer:
+        serversTransport: snared-transport
+        healthCheck:
+          path: /healthz
+          interval: 10s
+          timeout: 1s
+        servers:
+          # Loopback-only bridge to /run/snared/snared.sock (see snared-tcp-bridge.service)
+          - url: "http://127.0.0.1:9109"
+
+    app-service:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8080"

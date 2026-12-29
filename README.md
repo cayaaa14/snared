@@ -31,6 +31,15 @@ Instead of tailing rotating access logs like Fail2Ban, **snared** accepts real-t
 - **Instant & threshold profiles:** Ban fatal honeypot hits immediately, or require *N* strikes within a time window with escalating TTLs.
 - **Hardened by default:** Runs as an unprivileged `snared` user with only `CAP_NET_ADMIN` and `0660` Unix socket permissions.
 
+## Reverse Proxy Integrations
+
+Production-ready, copy-pasteable configurations are available under [`examples/`](examples/README.md):
+
+- **Nginx:** [`examples/nginx/honeypot.conf`](examples/nginx/honeypot.conf) (raw `map $request_uri`, anchored patterns, `mirror` + `try_files ... @drop_conn`) and [`examples/nginx/realip-cloudflare.conf`](examples/nginx/realip-cloudflare.conf) (safe `set_real_ip_from` setup).
+- **Caddy:** [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile) (raw `{http.request.orig_uri}`, `trusted_proxies`, native Unix socket + `abort`).
+- **HAProxy:** [`examples/haproxy/snared.cfg`](examples/haproxy/snared.cfg) (raw `url_reg`, anti-spoofing peer ACLs, native Unix socket + `silent-drop`).
+- **Traefik:** [`examples/traefik/traefik.yml`](examples/traefik/traefik.yml), [`examples/traefik/dynamic-snared.yml`](examples/traefik/dynamic-snared.yml), and [`examples/traefik/snared-tcp-bridge.service`](examples/traefik/snared-tcp-bridge.service).
+
 ## Roadmap
 
 ### `v0.1.0` (MVP)

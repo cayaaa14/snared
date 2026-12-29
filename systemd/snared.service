@@ -8,11 +8,13 @@ Wants=network-online.target
 Type=simple
 User=snared
 Group=snared
-ExecStart=/usr/local/bin/snared
+ExecStartPre=/usr/local/bin/snared --config /etc/snared/config.toml --check-config
+ExecStart=/usr/local/bin/snared --config /etc/snared/config.toml
 Restart=on-failure
 RestartSec=2s
 
-# Runtime directory for /run/snared/snared.sock (0660 permissions)
+# Configuration and runtime directories
+ConfigurationDirectory=snared
 RuntimeDirectory=snared
 RuntimeDirectoryMode=0750
 UMask=0007

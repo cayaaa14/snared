@@ -27,6 +27,16 @@ impl DedupeCache {
         self.should_enqueue_at(ip, Instant::now())
     }
 
+    /// Removes `ip` from the cooldown cache so subsequent ban signals are not
+    /// suppressed (used when an operator unbans an IP).
+    pub fn remove(&self, ip: IpAddr) -> bool {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&ip).is_some()
+    }
+
     pub fn should_enqueue_at(&self, ip: IpAddr, now: Instant) -> bool {
         if self.cooldown.is_zero() {
             return true;
@@ -75,6 +85,19 @@ mod tests {
         assert!(!cache.should_enqueue_at(ip, t0 + Duration::from_secs(29)));
         assert!(cache.should_enqueue_at(ip, t0 + Duration::from_secs(30)));
         assert!(!cache.should_enqueue_at(ip, t0 + Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn remove_clears_cooldown_immediately() {
+        let cache = DedupeCache::new(Duration::from_secs(60), 100);
+        let ip: IpAddr = "203.0.113.8".parse().unwrap();
+        let t0 = Instant::now();
+
+        assert!(cache.should_enqueue_at(ip, t0));
+        assert!(!cache.should_enqueue_at(ip, t0 + Duration::from_secs(1)));
+        assert!(cache.remove(ip));
+        assert!(!cache.remove(ip));
+        assert!(cache.should_enqueue_at(ip, t0 + Duration::from_secs(2)));
     }
 
     #[test]

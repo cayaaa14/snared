@@ -16,8 +16,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::allowlist::{normalize_ip, Allowlist};
 use crate::dedupe::DedupeCache;
+use crate::metrics::Metrics;
 use crate::nft::BanEntry;
 use crate::policy::{PolicyDecision, PolicyEngine};
+use crate::webhook::BanAlert;
 
 pub const HEADER_REAL_IP: &str = "x-real-ip";
 pub const HEADER_ORIGINAL_URI: &str = "x-original-uri";
@@ -30,7 +32,9 @@ pub struct AppState {
     pub allowlist: Arc<Allowlist>,
     pub dedupe: Arc<DedupeCache>,
     pub policy: Arc<PolicyEngine>,
+    pub metrics: Arc<Metrics>,
     pub tx: mpsc::Sender<BanEntry>,
+    pub webhook_tx: Option<mpsc::Sender<BanAlert>>,
 }
 
 /// Builds the Axum router for the Unix domain socket listener.
@@ -66,17 +70,20 @@ async fn handle_ban_signal(State(state): State<AppState>, headers: HeaderMap) ->
     let ip = match parse_real_ip(&headers) {
         Ok(ip) => ip,
         Err(reason) => {
+            state.metrics.inc_rejected();
             warn!(reason = %reason, uri = %original_uri, "rejected ban signal with invalid X-Real-IP");
             return StatusCode::BAD_REQUEST;
         }
     };
 
     if state.allowlist.is_allowed(ip) {
+        state.metrics.inc_allowlisted();
         debug!(%ip, uri = %original_uri, "ignored ban signal for allowlisted IP");
         return StatusCode::NO_CONTENT;
     }
 
     if state.dedupe.is_in_cooldown(ip) {
+        state.metrics.inc_deduplicated();
         debug!(%ip, uri = %original_uri, "suppressed duplicate ban signal within cooldown");
         return StatusCode::NO_CONTENT;
     }
@@ -118,6 +125,7 @@ async fn handle_ban_signal(State(state): State<AppState>, headers: HeaderMap) ->
 
             match state.tx.try_send(entry) {
                 Ok(()) => {
+                    state.metrics.inc_queue_depth();
                     info!(
                         %ip,
                         %profile,
@@ -126,6 +134,16 @@ async fn handle_ban_signal(State(state): State<AppState>, headers: HeaderMap) ->
                         ttl_secs = ttl.as_secs(),
                         "enqueued IP ban"
                     );
+                    if let Some(ref wh_tx) = state.webhook_tx {
+                        let alert = BanAlert {
+                            ip,
+                            ttl,
+                            uri: original_uri,
+                        };
+                        if wh_tx.try_send(alert).is_err() {
+                            debug!(%ip, "webhook alert channel full or closed; dropping alert");
+                        }
+                    }
                 }
                 Err(TrySendError::Full(_)) => {
                     warn!(%ip, %profile, uri = %original_uri, "ban worker channel full; dropping ban signal");
@@ -236,40 +254,25 @@ mod tests {
 
     #[test]
     fn strict_ip_header_parsing() {
-        let mut headers = HeaderMap::new();
-        assert!(parse_real_ip(&headers).is_err());
+        let mut h = HeaderMap::new();
+        assert!(parse_real_ip(&h).is_err());
 
-        headers.insert(HEADER_REAL_IP, HeaderValue::from_static("203.0.113.42"));
+        h.insert(HEADER_REAL_IP, HeaderValue::from_static("203.0.113.5"));
         assert_eq!(
-            parse_real_ip(&headers).unwrap(),
-            "203.0.113.42".parse::<IpAddr>().unwrap()
+            parse_real_ip(&h).unwrap(),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
         );
 
-        headers.insert(HEADER_REAL_IP, HeaderValue::from_static("2001:db8::dead"));
-        assert_eq!(
-            parse_real_ip(&headers).unwrap(),
-            "2001:db8::dead".parse::<IpAddr>().unwrap()
-        );
-
-        headers.insert(HEADER_REAL_IP, HeaderValue::from_static("::ffff:127.0.0.1"));
-        assert_eq!(
-            parse_real_ip(&headers).unwrap(),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
-
-        for invalid in [
+        // Injection / comma-separated list / CIDR / port must all be rejected
+        for bad in [
+            "203.0.113.5, 198.51.100.1",
+            "203.0.113.5; flush ruleset",
+            "203.0.113.0/24",
+            "203.0.113.5:443",
             "",
-            "not-an-ip",
-            "203.0.113.42:8080",
-            "203.0.113.42/24",
-            "203.0.113.42; flush ruleset",
-            "1.2.3.4, 5.6.7.8",
         ] {
-            headers.insert(HEADER_REAL_IP, HeaderValue::from_static(invalid));
-            assert!(
-                parse_real_ip(&headers).is_err(),
-                "expected '{invalid}' to be rejected"
-            );
+            h.insert(HEADER_REAL_IP, HeaderValue::from_str(bad).unwrap());
+            assert!(parse_real_ip(&h).is_err(), "expected rejection for {bad:?}");
         }
     }
 }

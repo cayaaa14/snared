@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use snared::allowlist::Allowlist;
 use snared::config::{PolicyConfig, PolicyMode, PolicyProfile};
 use snared::dedupe::DedupeCache;
+use snared::metrics::Metrics;
 use snared::netlink::{NetlinkBackend, NetlinkBatch, NetlinkTransport};
 use snared::nft::{
     bootstrap_nftables, NftCliBackend, NftError, NftExecutor, NftTarget, SubprocessNftExecutor,
@@ -85,6 +86,7 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
     let (tx, rx) = mpsc::channel(64);
     let executor = Arc::new(MockNftExecutor::default());
     let backend = Arc::new(NftCliBackend::with_executor(Arc::clone(&executor)));
+    let metrics = Arc::new(Metrics::new());
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
         backend,
@@ -98,6 +100,7 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
                 set_v6: "blocked_v6".to_string(),
             },
         },
+        Arc::clone(&metrics),
     ));
 
     let state = AppState {
@@ -107,7 +110,9 @@ async fn unix_socket_server_permissions_allowlist_dedupe_and_dual_stack_batching
         ])),
         dedupe: Arc::new(DedupeCache::new(Duration::from_secs(30), 1024)),
         policy: Arc::new(PolicyEngine::new(PolicyConfig::default(), 1024)),
+        metrics,
         tx,
+        webhook_tx: None,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -249,6 +254,7 @@ async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
     let (tx, rx) = mpsc::channel(64);
     let executor = Arc::new(MockNftExecutor::default());
     let backend = Arc::new(NftCliBackend::with_executor(Arc::clone(&executor)));
+    let metrics = Arc::new(Metrics::new());
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
         backend,
@@ -262,6 +268,7 @@ async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
                 set_v6: "blocked_v6".to_string(),
             },
         },
+        Arc::clone(&metrics),
     ));
 
     // Disable dedupe cooldown (0s) so we can verify repeat-offender escalation immediately
@@ -269,7 +276,9 @@ async fn profile_header_selects_instant_vs_threshold_and_escalates_ttl() {
         allowlist: Arc::new(Allowlist::default()),
         dedupe: Arc::new(DedupeCache::new(Duration::ZERO, 1024)),
         policy: Arc::new(PolicyEngine::new(policy_cfg, 1024)),
+        metrics,
         tx,
+        webhook_tx: None,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -384,6 +393,7 @@ async fn netlink_backend_batches_dual_stack_bans_over_unix_socket() {
     let (tx, rx) = mpsc::channel(32);
     let transport = Arc::new(MockNetlinkTransport::default());
     let backend = Arc::new(NetlinkBackend::with_transport(Arc::clone(&transport)));
+    let metrics = Arc::new(Metrics::new());
     let worker_handle = tokio::spawn(run_batch_worker(
         rx,
         backend,
@@ -397,13 +407,16 @@ async fn netlink_backend_batches_dual_stack_bans_over_unix_socket() {
                 set_v6: "blocked_v6".to_string(),
             },
         },
+        Arc::clone(&metrics),
     ));
 
     let state = AppState {
         allowlist: Arc::new(Allowlist::default()),
         dedupe: Arc::new(DedupeCache::new(Duration::from_secs(30), 1024)),
         policy: Arc::new(PolicyEngine::new(policy_cfg, 1024)),
+        metrics,
         tx,
+        webhook_tx: None,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

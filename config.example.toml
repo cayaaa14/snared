@@ -16,7 +16,9 @@ dedupe_cooldown = "30s"
 dedupe_max_entries = 100000
 
 [nftables]
-# Path or binary name for the `nft` CLI executable.
+# Firewall backend: "cli" (spawns `nft -f -`) or "netlink" (direct Linux AF_NETLINK syscalls; requires only CAP_NET_ADMIN).
+backend = "cli"
+# Path or binary name for the `nft` CLI executable (used when backend = "cli").
 binary = "nft"
 # Idempotently create the inet table, input chain, and timeout sets on startup.
 # Set to false if managing the nftables schema externally (see deploy/nftables-snared.conf).

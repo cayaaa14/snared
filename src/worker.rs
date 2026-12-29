@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::nft::{build_nft_script, BanEntry, NftExecutor, NftTarget};
+use crate::nft::{BanEntry, FirewallBackend, NftTarget};
 
 /// Configuration for the background batching worker.
 #[derive(Debug, Clone)]
@@ -15,10 +15,10 @@ pub struct BatchWorkerConfig {
 }
 
 /// Consumes ban requests from a bounded `mpsc` channel, batches them by size
-/// or flush interval, and applies atomic `nft -f -` transactions.
-pub async fn run_batch_worker<E: NftExecutor>(
+/// or flush interval, and applies atomic firewall transactions via `backend`.
+pub async fn run_batch_worker<B: FirewallBackend + ?Sized>(
     mut rx: mpsc::Receiver<BanEntry>,
-    executor: Arc<E>,
+    backend: Arc<B>,
     config: BatchWorkerConfig,
 ) {
     let max_batch_size = config.max_batch_size.max(1);
@@ -55,14 +55,23 @@ pub async fn run_batch_worker<E: NftExecutor>(
             }
         }
 
-        if let Some(script) = build_nft_script(&config.target, &batch) {
+        if !batch.is_empty() {
             let count = batch.len();
-            match executor.apply(&script).await {
+            match backend.ban_batch(&config.target, &batch).await {
                 Ok(()) => {
-                    info!(batch_size = count, "applied nftables ban batch");
+                    info!(
+                        backend = backend.name(),
+                        batch_size = count,
+                        "applied nftables ban batch"
+                    );
                 }
                 Err(err) => {
-                    error!(batch_size = count, error = %err, "failed to apply nftables ban batch");
+                    error!(
+                        backend = backend.name(),
+                        batch_size = count,
+                        error = %err,
+                        "failed to apply nftables ban batch"
+                    );
                 }
             }
         }
@@ -80,7 +89,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::nft::NftError;
+    use crate::nft::{NftCliBackend, NftError, NftExecutor};
 
     #[derive(Default)]
     struct RecordingExecutor {
@@ -101,6 +110,7 @@ mod tests {
     async fn batches_multiple_dual_stack_bans_into_single_transaction() {
         let (tx, rx) = mpsc::channel(16);
         let executor = Arc::new(RecordingExecutor::default());
+        let backend = Arc::new(NftCliBackend::with_executor(Arc::clone(&executor)));
         let worker_cfg = BatchWorkerConfig {
             max_batch_size: 4,
             flush_interval: Duration::from_millis(50),
@@ -112,7 +122,7 @@ mod tests {
             },
         };
 
-        let worker = tokio::spawn(run_batch_worker(rx, Arc::clone(&executor), worker_cfg));
+        let worker = tokio::spawn(run_batch_worker(rx, backend, worker_cfg));
 
         tx.send(BanEntry {
             ip: "203.0.113.1".parse().unwrap(),

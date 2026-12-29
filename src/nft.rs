@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -47,7 +48,7 @@ impl NftTarget {
     }
 }
 
-/// Error returned when executing an `nft` command fails.
+/// Error returned when executing a firewall transaction fails.
 #[derive(Debug)]
 pub enum NftError {
     Spawn(std::io::Error),
@@ -55,6 +56,8 @@ pub enum NftError {
     Timeout(Duration),
     CommandFailed { status: Option<i32>, stderr: String },
     ParseError(String),
+    Netlink(String),
+    NetlinkErrno { code: i32, message: String },
 }
 
 impl fmt::Display for NftError {
@@ -67,11 +70,43 @@ impl fmt::Display for NftError {
                 write!(f, "nft exited with status {status:?}: {}", stderr.trim())
             }
             Self::ParseError(msg) => write!(f, "failed to parse nft JSON output: {msg}"),
+            Self::Netlink(msg) => write!(f, "netlink error: {msg}"),
+            Self::NetlinkErrno { code, message } => {
+                write!(f, "netlink kernel error (errno {code}): {message}")
+            }
         }
     }
 }
 
 impl std::error::Error for NftError {}
+
+/// High-level firewall backend abstraction implemented by both `NftCliBackend`
+/// (subprocess `nft -f -`) and `NetlinkBackend` (direct Linux `AF_NETLINK` syscalls).
+pub trait FirewallBackend: Send + Sync {
+    /// Human-readable backend name for logging (e.g. `"cli"`, `"netlink"`).
+    fn name(&self) -> &'static str;
+
+    /// Idempotently creates the `inet` table, dual-stack timeout sets, hook chain,
+    /// and drop rules while preserving existing banned set elements.
+    fn bootstrap<'a>(
+        &'a self,
+        target: &'a NftTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>>;
+
+    /// Atomically inserts a dual-stack batch of IPv4/IPv6 elements with TTLs.
+    fn ban_batch<'a>(
+        &'a self,
+        target: &'a NftTarget,
+        entries: &'a [BanEntry],
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>>;
+
+    /// Atomically deletes a dual-stack batch of IPv4/IPv6 elements.
+    fn unban_batch<'a>(
+        &'a self,
+        target: &'a NftTarget,
+        ips: &'a [IpAddr],
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>>;
+}
 
 /// Builds an atomic, idempotent `nft -f -` bootstrap script that creates the
 /// dual-stack `inet` table, `blocked_v4`/`blocked_v6` timeout sets, and `input`
@@ -172,6 +207,59 @@ pub fn build_unban_script(target: &NftTarget, ip: IpAddr) -> String {
         "delete element inet {} {} {{ {ip} }}\n",
         target.table, set_name
     )
+}
+
+/// Builds an atomic `nft -f -` script deleting IPv4 and/or IPv6 elements from their sets.
+pub fn build_unban_batch_script(target: &NftTarget, ips: &[IpAddr]) -> Option<String> {
+    let mut v4: BTreeSet<Ipv4Addr> = BTreeSet::new();
+    let mut v6: BTreeSet<Ipv6Addr> = BTreeSet::new();
+
+    for &ip in ips {
+        match ip {
+            IpAddr::V4(addr) => {
+                v4.insert(addr);
+            }
+            IpAddr::V6(addr) => {
+                v6.insert(addr);
+            }
+        }
+    }
+
+    if v4.is_empty() && v6.is_empty() {
+        return None;
+    }
+
+    let mut script = String::new();
+
+    if !v4.is_empty() {
+        script.push_str(&format!(
+            "delete element inet {} {} {{ ",
+            target.table, target.set_v4
+        ));
+        for (idx, addr) in v4.iter().enumerate() {
+            if idx > 0 {
+                script.push_str(", ");
+            }
+            script.push_str(&addr.to_string());
+        }
+        script.push_str(" }\n");
+    }
+
+    if !v6.is_empty() {
+        script.push_str(&format!(
+            "delete element inet {} {} {{ ",
+            target.table, target.set_v6
+        ));
+        for (idx, addr) in v6.iter().enumerate() {
+            if idx > 0 {
+                script.push_str(", ");
+            }
+            script.push_str(&addr.to_string());
+        }
+        script.push_str(" }\n");
+    }
+
+    Some(script)
 }
 
 /// Parses `nft -j list set inet <table> <set>` JSON output into active ban entries.
@@ -334,6 +422,68 @@ impl NftExecutor for SubprocessNftExecutor {
     }
 }
 
+/// Firewall backend that executes atomic `nft -f -` scripts via an `NftExecutor`.
+#[derive(Debug, Clone)]
+pub struct NftCliBackend<E = SubprocessNftExecutor> {
+    executor: Arc<E>,
+}
+
+impl NftCliBackend<SubprocessNftExecutor> {
+    pub fn new(binary: PathBuf, timeout: Duration) -> Self {
+        Self {
+            executor: Arc::new(SubprocessNftExecutor::new(binary, timeout)),
+        }
+    }
+}
+
+impl<E: NftExecutor> NftCliBackend<E> {
+    pub fn with_executor(executor: Arc<E>) -> Self {
+        Self { executor }
+    }
+}
+
+impl<E: NftExecutor> FirewallBackend for NftCliBackend<E> {
+    fn name(&self) -> &'static str {
+        "cli"
+    }
+
+    fn bootstrap<'a>(
+        &'a self,
+        target: &'a NftTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>> {
+        let script = build_bootstrap_script(target);
+        Box::pin(async move { self.executor.apply(&script).await })
+    }
+
+    fn ban_batch<'a>(
+        &'a self,
+        target: &'a NftTarget,
+        entries: &'a [BanEntry],
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>> {
+        let script = build_nft_script(target, entries);
+        Box::pin(async move {
+            match script {
+                Some(script) => self.executor.apply(&script).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn unban_batch<'a>(
+        &'a self,
+        target: &'a NftTarget,
+        ips: &'a [IpAddr],
+    ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>> {
+        let script = build_unban_batch_script(target, ips);
+        Box::pin(async move {
+            match script {
+                Some(script) => self.executor.apply(&script).await,
+                None => Ok(()),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -432,6 +582,22 @@ mod tests {
             build_unban_script(&target(), "2001:db8::1".parse().unwrap()),
             "delete element inet snared blocked_v6 { 2001:db8::1 }\n"
         );
+    }
+
+    #[test]
+    fn builds_dual_stack_unban_batch_script() {
+        let ips: Vec<IpAddr> = vec![
+            "203.0.113.10".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "203.0.113.10".parse().unwrap(),
+        ];
+        let script = build_unban_batch_script(&target(), &ips).unwrap();
+        assert_eq!(
+            script,
+            "delete element inet snared blocked_v4 { 203.0.113.10 }\n\
+             delete element inet snared blocked_v6 { 2001:db8::1 }\n"
+        );
+        assert!(build_unban_batch_script(&target(), &[]).is_none());
     }
 
     #[test]

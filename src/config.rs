@@ -32,6 +32,24 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Firewall backend implementation under `[nftables]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NftBackendKind {
+    #[default]
+    Cli,
+    Netlink,
+}
+
+impl fmt::Display for NftBackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cli => f.write_str("cli"),
+            Self::Netlink => f.write_str("netlink"),
+        }
+    }
+}
+
 /// Supported log output formats under `[logging]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogFormat {
@@ -132,6 +150,8 @@ pub struct DaemonConfig {
     pub batch_max_size: usize,
     /// Maximum time to wait before flushing a partial batch.
     pub batch_flush_interval: Duration,
+    /// Firewall backend implementation (`cli` or `netlink`).
+    pub nft_backend: NftBackendKind,
     /// Path or binary name for the `nft` executable.
     pub nft_binary: PathBuf,
     /// Timeout for each `nft -f -` subprocess invocation.
@@ -167,6 +187,7 @@ impl Default for DaemonConfig {
             channel_capacity: 4096,
             batch_max_size: 128,
             batch_flush_interval: Duration::from_millis(100),
+            nft_backend: NftBackendKind::Cli,
             nft_binary: PathBuf::from("nft"),
             nft_timeout: Duration::from_secs(5),
             nft_table: "snared".to_string(),
@@ -216,6 +237,7 @@ impl Default for RawServerConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawNftablesConfig {
+    backend: NftBackendKind,
     binary: PathBuf,
     auto_bootstrap: bool,
     table: String,
@@ -230,6 +252,7 @@ struct RawNftablesConfig {
 impl Default for RawNftablesConfig {
     fn default() -> Self {
         Self {
+            backend: NftBackendKind::Cli,
             binary: PathBuf::from("nft"),
             auto_bootstrap: true,
             table: "snared".to_string(),
@@ -381,6 +404,7 @@ impl DaemonConfig {
             channel_capacity: raw.server.channel_capacity,
             batch_max_size: raw.nftables.batch_max_size,
             batch_flush_interval,
+            nft_backend: raw.nftables.backend,
             nft_binary: raw.nftables.binary,
             nft_timeout,
             nft_table,
@@ -877,5 +901,22 @@ escalations = ["1h", "24h", "7d"]
         assert_eq!(login.threshold, Some(5));
         assert_eq!(login.window, Some(Duration::from_secs(900)));
         assert_eq!(login.escalations.len(), 3);
+    }
+
+    #[test]
+    fn parses_nftables_backend_selection_cli_and_netlink() {
+        let default_cfg = DaemonConfig::from_toml_str("").unwrap();
+        assert_eq!(default_cfg.nft_backend, NftBackendKind::Cli);
+
+        let nl_cfg = DaemonConfig::from_toml_str(
+            r#"
+[nftables]
+backend = "netlink"
+"#,
+        )
+        .unwrap();
+        assert_eq!(nl_cfg.nft_backend, NftBackendKind::Netlink);
+
+        assert!(DaemonConfig::from_toml_str("[nftables]\nbackend = \"iptables\"\n").is_err());
     }
 }

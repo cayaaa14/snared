@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::Router;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
@@ -36,12 +36,26 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/state/{ip}", delete(clear_ip_state))
         .fallback(handle_ban_signal)
         .with_state(state)
 }
 
 async fn healthz() -> (StatusCode, &'static str) {
     (StatusCode::OK, "ok")
+}
+
+async fn clear_ip_state(
+    State(state): State<AppState>,
+    AxumPath(raw_ip): AxumPath<String>,
+) -> StatusCode {
+    let Ok(parsed) = raw_ip.trim().parse::<IpAddr>() else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let ip = normalize_ip(parsed);
+    let cleared = state.dedupe.remove(ip);
+    info!(%ip, cleared, "cleared local dedup state via control socket");
+    StatusCode::NO_CONTENT
 }
 
 async fn handle_ban_signal(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {

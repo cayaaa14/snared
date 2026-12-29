@@ -7,6 +7,8 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::Serialize;
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -15,6 +17,16 @@ use tokio::process::Command;
 pub struct BanEntry {
     pub ip: IpAddr,
     pub ttl: Duration,
+}
+
+/// An active ban read from an `nftables` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveBan {
+    pub ip: IpAddr,
+    /// Remaining TTL in seconds (`None` if the element has no expiration).
+    pub expires_secs: Option<u64>,
+    /// Original configured timeout in seconds, if reported by `nft`.
+    pub timeout_secs: Option<u64>,
 }
 
 /// Target `nftables` `inet` table, hook chain, and dual-stack timeout set names.
@@ -26,13 +38,23 @@ pub struct NftTarget {
     pub set_v6: String,
 }
 
-/// Error returned when executing an `nft -f -` transaction fails.
+impl NftTarget {
+    pub fn set_for_ip(&self, ip: IpAddr) -> &str {
+        match ip {
+            IpAddr::V4(_) => &self.set_v4,
+            IpAddr::V6(_) => &self.set_v6,
+        }
+    }
+}
+
+/// Error returned when executing an `nft` command fails.
 #[derive(Debug)]
 pub enum NftError {
     Spawn(std::io::Error),
     WriteStdin(std::io::Error),
     Timeout(Duration),
     CommandFailed { status: Option<i32>, stderr: String },
+    ParseError(String),
 }
 
 impl fmt::Display for NftError {
@@ -44,6 +66,7 @@ impl fmt::Display for NftError {
             Self::CommandFailed { status, stderr } => {
                 write!(f, "nft exited with status {status:?}: {}", stderr.trim())
             }
+            Self::ParseError(msg) => write!(f, "failed to parse nft JSON output: {msg}"),
         }
     }
 }
@@ -142,15 +165,91 @@ pub fn build_nft_script(target: &NftTarget, entries: &[BanEntry]) -> Option<Stri
     Some(script)
 }
 
-/// Abstraction over executing an atomic `nft -f -` script.
+/// Builds an atomic `nft -f -` script deleting a single IP from its matching set.
+pub fn build_unban_script(target: &NftTarget, ip: IpAddr) -> String {
+    let set_name = target.set_for_ip(ip);
+    format!(
+        "delete element inet {} {} {{ {ip} }}\n",
+        target.table, set_name
+    )
+}
+
+/// Parses `nft -j list set inet <table> <set>` JSON output into active ban entries.
+pub fn parse_nft_set_json(raw_json: &str) -> Result<Vec<ActiveBan>, NftError> {
+    let root: Value =
+        serde_json::from_str(raw_json).map_err(|err| NftError::ParseError(err.to_string()))?;
+
+    let items = root
+        .get("nftables")
+        .and_then(Value::as_array)
+        .ok_or_else(|| NftError::ParseError("missing top-level 'nftables' array".to_string()))?;
+
+    let mut bans = Vec::new();
+    for item in items {
+        let Some(set_obj) = item.get("set") else {
+            continue;
+        };
+        let Some(elems) = set_obj.get("elem").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for elem in elems {
+            if let Some(ip_str) = elem.as_str() {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    bans.push(ActiveBan {
+                        ip,
+                        expires_secs: None,
+                        timeout_secs: None,
+                    });
+                }
+            } else if let Some(inner) = elem.get("elem") {
+                let Some(val_str) = inner.get("val").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Ok(ip) = val_str.parse::<IpAddr>() {
+                    let expires_secs = inner.get("expires").and_then(json_secs);
+                    let timeout_secs = inner.get("timeout").and_then(json_secs);
+                    bans.push(ActiveBan {
+                        ip,
+                        expires_secs,
+                        timeout_secs,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(bans)
+}
+
+fn json_secs(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        Some(u)
+    } else {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.ceil() as u64)
+    }
+}
+
+/// Abstraction over executing `nft` transactions and queries.
 pub trait NftExecutor: Send + Sync {
     fn apply<'a>(
         &'a self,
         script: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>>;
+
+    fn list_set<'a>(
+        &'a self,
+        table: &'a str,
+        set: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveBan>, NftError>> + Send + 'a>> {
+        let _ = (table, set);
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
-/// Executes atomic `nft -f -` transactions by spawning the `nft` CLI binary.
+/// Executes atomic `nft -f -` transactions and `nft -j list set` queries via the `nft` CLI binary.
 #[derive(Debug, Clone)]
 pub struct SubprocessNftExecutor {
     binary: PathBuf,
@@ -199,6 +298,38 @@ impl NftExecutor for SubprocessNftExecutor {
             }
 
             Ok(())
+        })
+    }
+
+    fn list_set<'a>(
+        &'a self,
+        table: &'a str,
+        set: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveBan>, NftError>> + Send + 'a>> {
+        Box::pin(async move {
+            let child = Command::new(&self.binary)
+                .args(["-j", "list", "set", "inet", table, set])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(NftError::Spawn)?;
+
+            let output = tokio::time::timeout(self.timeout, child.wait_with_output())
+                .await
+                .map_err(|_| NftError::Timeout(self.timeout))?
+                .map_err(NftError::Spawn)?;
+
+            if !output.status.success() {
+                return Err(NftError::CommandFailed {
+                    status: output.status.code(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                });
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_nft_set_json(&stdout)
         })
     }
 }
@@ -289,6 +420,51 @@ mod tests {
             "add element inet snared blocked_v4 { 198.51.100.7 timeout 1800s, 203.0.113.10 timeout 3600s }\n\
              add element inet snared blocked_v6 { 2001:db8::1 timeout 3600s }\n"
         );
+    }
+
+    #[test]
+    fn builds_unban_script_for_v4_and_v6() {
+        assert_eq!(
+            build_unban_script(&target(), "203.0.113.10".parse().unwrap()),
+            "delete element inet snared blocked_v4 { 203.0.113.10 }\n"
+        );
+        assert_eq!(
+            build_unban_script(&target(), "2001:db8::1".parse().unwrap()),
+            "delete element inet snared blocked_v6 { 2001:db8::1 }\n"
+        );
+    }
+
+    #[test]
+    fn parses_nft_json_set_with_timeout_and_plain_elements() {
+        let sample = r#"{
+            "nftables": [
+                { "metainfo": { "version": "1.0.9", "json_schema_version": 1 } },
+                {
+                    "set": {
+                        "family": "inet",
+                        "name": "blocked_v4",
+                        "table": "snared",
+                        "type": "ipv4_addr",
+                        "flags": ["timeout"],
+                        "elem": [
+                            { "elem": { "val": "203.0.113.10", "timeout": 3600, "expires": 3542 } },
+                            { "elem": { "val": "198.51.100.7", "timeout": 900, "expires": 12.4 } },
+                            "192.0.2.5"
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let bans = parse_nft_set_json(sample).unwrap();
+        assert_eq!(bans.len(), 3);
+        assert_eq!(bans[0].ip, "203.0.113.10".parse::<IpAddr>().unwrap());
+        assert_eq!(bans[0].expires_secs, Some(3542));
+        assert_eq!(bans[0].timeout_secs, Some(3600));
+        assert_eq!(bans[1].ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(bans[1].expires_secs, Some(13));
+        assert_eq!(bans[2].ip, "192.0.2.5".parse::<IpAddr>().unwrap());
+        assert_eq!(bans[2].expires_secs, None);
     }
 
     #[test]

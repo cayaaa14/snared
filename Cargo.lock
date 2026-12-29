@@ -641,6 +641,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",

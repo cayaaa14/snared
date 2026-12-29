@@ -28,6 +28,17 @@ impl Allowlist {
         Self { cidrs }
     }
 
+    /// Returns `true` if the IP (after normalization) is a loopback address.
+    pub fn is_loopback(ip: IpAddr) -> bool {
+        normalize_ip(ip).is_loopback()
+    }
+
+    /// Returns `true` if the IP matches any configured CIDR entry.
+    pub fn is_cidr_allowed(&self, ip: IpAddr) -> bool {
+        let normalized = normalize_ip(ip);
+        self.cidrs.iter().any(|net| net.contains(&normalized))
+    }
+
     /// Returns `true` if the IP is loopback or matches any configured CIDR entry.
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
         let normalized = normalize_ip(ip);

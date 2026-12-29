@@ -1,3 +1,4 @@
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use snared::allowlist::Allowlist;
+use snared::cli::{run_subcommand, Command};
 use snared::config::{DaemonConfig, LogFormat, DEFAULT_CONFIG_PATH};
 use snared::dedupe::DedupeCache;
 use snared::nft::{bootstrap_nftables, NftTarget, SubprocessNftExecutor};
@@ -22,12 +24,21 @@ use snared::worker::{run_batch_worker, BatchWorkerConfig};
 )]
 struct Cli {
     /// Path to the TOML configuration file.
-    #[arg(short, long, env = "SNARED_CONFIG", default_value = DEFAULT_CONFIG_PATH)]
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "SNARED_CONFIG",
+        default_value = DEFAULT_CONFIG_PATH
+    )]
     config: PathBuf,
 
     /// Validate the configuration file and exit without starting the daemon.
     #[arg(long)]
     check_config: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
 #[tokio::main]
@@ -55,6 +66,19 @@ async fn main() -> ExitCode {
             config.allowlist.len(),
         );
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(command) = cli.command {
+        let executor = SubprocessNftExecutor::new(config.nft_binary.clone(), config.nft_timeout);
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        return match run_subcommand(command, &config, &executor, &mut stdout, &mut stderr).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     init_tracing(&config);

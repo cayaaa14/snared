@@ -138,10 +138,14 @@ pub struct DaemonConfig {
     pub nft_timeout: Duration,
     /// Name of the `inet` nftables table (default: `snared`).
     pub nft_table: String,
+    /// Name of the `input` hook chain inside the `inet` table (default: `input`).
+    pub nft_chain: String,
     /// Name of the IPv4 timeout set (default: `blocked_v4`).
     pub nft_set_v4: String,
     /// Name of the IPv6 timeout set (default: `blocked_v6`).
     pub nft_set_v6: String,
+    /// Whether to idempotently create the nftables table, chain, and sets on startup.
+    pub nft_auto_bootstrap: bool,
     /// Additional CIDR ranges exempt from banning (loopback is always allowed).
     pub allowlist: Vec<IpNet>,
     /// Validated ban policies and route-to-profile mappings.
@@ -166,8 +170,10 @@ impl Default for DaemonConfig {
             nft_binary: PathBuf::from("nft"),
             nft_timeout: Duration::from_secs(5),
             nft_table: "snared".to_string(),
+            nft_chain: "input".to_string(),
             nft_set_v4: "blocked_v4".to_string(),
             nft_set_v6: "blocked_v6".to_string(),
+            nft_auto_bootstrap: true,
             allowlist: Vec::new(),
             policy,
             logging: LoggingConfig::default(),
@@ -211,7 +217,9 @@ impl Default for RawServerConfig {
 #[serde(default, deny_unknown_fields)]
 struct RawNftablesConfig {
     binary: PathBuf,
+    auto_bootstrap: bool,
     table: String,
+    chain: String,
     set_v4: String,
     set_v6: String,
     batch_max_size: usize,
@@ -223,7 +231,9 @@ impl Default for RawNftablesConfig {
     fn default() -> Self {
         Self {
             binary: PathBuf::from("nft"),
+            auto_bootstrap: true,
             table: "snared".to_string(),
+            chain: "input".to_string(),
             set_v4: "blocked_v4".to_string(),
             set_v6: "blocked_v6".to_string(),
             batch_max_size: 128,
@@ -333,6 +343,7 @@ impl DaemonConfig {
             return Err(ConfigError::new("nftables.binary must not be empty"));
         }
         let nft_table = validate_nft_identifier("nftables.table", &raw.nftables.table)?;
+        let nft_chain = validate_nft_identifier("nftables.chain", &raw.nftables.chain)?;
         let nft_set_v4 = validate_nft_identifier("nftables.set_v4", &raw.nftables.set_v4)?;
         let nft_set_v6 = validate_nft_identifier("nftables.set_v6", &raw.nftables.set_v6)?;
         if raw.nftables.batch_max_size == 0 {
@@ -371,8 +382,10 @@ impl DaemonConfig {
             nft_binary: raw.nftables.binary,
             nft_timeout,
             nft_table,
+            nft_chain,
             nft_set_v4,
             nft_set_v6,
+            nft_auto_bootstrap: raw.nftables.auto_bootstrap,
             allowlist,
             policy,
             logging,
@@ -654,7 +667,7 @@ fn parse_cidr_entry(idx: usize, raw: &str) -> Result<IpNet, ConfigError> {
     )))
 }
 
-/// Validates an nftables table or set identifier to prevent script injection.
+/// Validates an nftables table, chain, or set identifier to prevent script injection.
 pub fn validate_nft_identifier(field: &str, value: &str) -> Result<String, ConfigError> {
     let trimmed = value.trim();
     if trimmed.is_empty()
@@ -729,7 +742,9 @@ mod tests {
         assert_eq!(cfg.ban_ttl, Duration::from_secs(86_400));
         assert_eq!(cfg.dedupe_cooldown, Duration::from_secs(30));
         assert_eq!(cfg.batch_flush_interval, Duration::from_millis(100));
+        assert!(cfg.nft_auto_bootstrap);
         assert_eq!(cfg.nft_table, "snared");
+        assert_eq!(cfg.nft_chain, "input");
         assert_eq!(cfg.allowlist.len(), 3);
         assert_eq!(cfg.policy.default_profile, "instant");
         assert_eq!(cfg.policy.profiles.len(), 2);
@@ -739,6 +754,33 @@ mod tests {
         );
         assert_eq!(cfg.logging.level, "info");
         assert_eq!(cfg.logging.format, LogFormat::Pretty);
+    }
+
+    #[test]
+    fn parses_nftables_auto_bootstrap_and_chain_in_toml() {
+        let defaults = DaemonConfig::from_toml_str("").unwrap();
+        assert!(defaults.nft_auto_bootstrap);
+        assert_eq!(defaults.nft_chain, "input");
+
+        let custom = DaemonConfig::from_toml_str(
+            r#"
+[nftables]
+auto_bootstrap = false
+chain = "snared_input"
+"#,
+        )
+        .unwrap();
+        assert!(!custom.nft_auto_bootstrap);
+        assert_eq!(custom.nft_chain, "snared_input");
+
+        let bad_chain = DaemonConfig::from_toml_str(
+            r#"
+[nftables]
+chain = "input; flush ruleset"
+"#,
+        )
+        .unwrap_err();
+        assert!(bad_chain.to_string().contains("nftables.chain"));
     }
 
     #[test]

@@ -106,6 +106,7 @@ mod tests {
             flush_interval: Duration::from_millis(50),
             target: NftTarget {
                 table: "snared".to_string(),
+                chain: "input".to_string(),
                 set_v4: "blocked_v4".to_string(),
                 set_v6: "blocked_v6".to_string(),
             },

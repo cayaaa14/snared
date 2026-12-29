@@ -18,8 +18,13 @@ dedupe_max_entries = 100000
 [nftables]
 # Path or binary name for the `nft` CLI executable.
 binary = "nft"
+# Idempotently create the inet table, input chain, and timeout sets on startup.
+# Set to false if managing the nftables schema externally (see deploy/nftables-snared.conf).
+auto_bootstrap = true
 # Name of the `inet` nftables table.
 table = "snared"
+# Name of the `input` hook chain inside the `inet` table.
+chain = "input"
 # Dual-stack timeout set names inside the `inet` table.
 set_v4 = "blocked_v4"
 set_v6 = "blocked_v6"

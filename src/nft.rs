@@ -17,10 +17,11 @@ pub struct BanEntry {
     pub ttl: Duration,
 }
 
-/// Target `nftables` `inet` table and dual-stack timeout set names.
+/// Target `nftables` `inet` table, hook chain, and dual-stack timeout set names.
 #[derive(Debug, Clone)]
 pub struct NftTarget {
     pub table: String,
+    pub chain: String,
     pub set_v4: String,
     pub set_v6: String,
 }
@@ -48,6 +49,38 @@ impl fmt::Display for NftError {
 }
 
 impl std::error::Error for NftError {}
+
+/// Builds an atomic, idempotent `nft -f -` bootstrap script that creates the
+/// dual-stack `inet` table, `blocked_v4`/`blocked_v6` timeout sets, and `input`
+/// filter chain with drop rules.
+///
+/// Only the `snared` hook chain rules are flushed inside the atomic transaction
+/// so repeated daemon restarts never duplicate drop rules while preserving all
+/// existing banned elements and remaining timeouts in `set_v4` and `set_v6`.
+pub fn build_bootstrap_script(target: &NftTarget) -> String {
+    format!(
+        "add table inet {table}\n\
+         add set inet {table} {set_v4} {{ type ipv4_addr; flags timeout; }}\n\
+         add set inet {table} {set_v6} {{ type ipv6_addr; flags timeout; }}\n\
+         add chain inet {table} {chain} {{ type filter hook input priority -10; policy accept; }}\n\
+         flush chain inet {table} {chain}\n\
+         add rule inet {table} {chain} ip saddr @{set_v4} drop comment \"snared-drop-v4\"\n\
+         add rule inet {table} {chain} ip6 saddr @{set_v6} drop comment \"snared-drop-v6\"\n",
+        table = target.table,
+        chain = target.chain,
+        set_v4 = target.set_v4,
+        set_v6 = target.set_v6,
+    )
+}
+
+/// Executes the idempotent `nftables` bootstrap script via `executor`.
+pub async fn bootstrap_nftables<E: NftExecutor + ?Sized>(
+    executor: &E,
+    target: &NftTarget,
+) -> Result<(), NftError> {
+    let script = build_bootstrap_script(target);
+    executor.apply(&script).await
+}
 
 /// Builds an atomic `nft -f -` script adding IPv4 and/or IPv6 elements with TTLs.
 ///
@@ -172,14 +205,61 @@ impl NftExecutor for SubprocessNftExecutor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn target() -> NftTarget {
         NftTarget {
             table: "snared".to_string(),
+            chain: "input".to_string(),
             set_v4: "blocked_v4".to_string(),
             set_v6: "blocked_v6".to_string(),
         }
+    }
+
+    #[test]
+    fn builds_idempotent_bootstrap_script_preserving_existing_sets() {
+        let script = build_bootstrap_script(&target());
+        assert_eq!(
+            script,
+            "add table inet snared\n\
+             add set inet snared blocked_v4 { type ipv4_addr; flags timeout; }\n\
+             add set inet snared blocked_v6 { type ipv6_addr; flags timeout; }\n\
+             add chain inet snared input { type filter hook input priority -10; policy accept; }\n\
+             flush chain inet snared input\n\
+             add rule inet snared input ip saddr @blocked_v4 drop comment \"snared-drop-v4\"\n\
+             add rule inet snared input ip6 saddr @blocked_v6 drop comment \"snared-drop-v6\"\n"
+        );
+        // Must never flush the table or sets so existing banned elements survive restarts
+        assert!(!script.contains("flush table"));
+        assert!(!script.contains("flush set"));
+        assert!(!script.contains("delete table"));
+        assert!(!script.contains("delete set"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_nftables_is_repeatable_across_restarts() {
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<String>>);
+
+        impl NftExecutor for Capture {
+            fn apply<'a>(
+                &'a self,
+                script: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NftError>> + Send + 'a>> {
+                self.0.lock().unwrap().push(script.to_string());
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let exec = Capture::default();
+        bootstrap_nftables(&exec, &target()).await.unwrap();
+        bootstrap_nftables(&exec, &target()).await.unwrap();
+
+        let runs = exec.0.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], runs[1]);
     }
 
     #[test]

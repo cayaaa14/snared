@@ -1,0 +1,67 @@
+# =============================================================================
+# snared — Production Caddy v2 Integration
+# =============================================================================
+#
+# Pitfalls avoided:
+#   1. Uses CEL `expression` matching against raw `{http.request.orig_uri}` so
+#      Caddy's path normalization cannot hide encoded traversal or dotfile probes.
+#   2. Anchored patterns + explicit `/.well-known/` exemption prevent false
+#      positives on legitimate routes.
+#   3. Configures `trusted_proxies` globally so `{client_ip}` is derived strictly
+#      from the TCP peer (or explicitly trusted proxy CIDRs) — never spoofable
+#      by untrusted `X-Forwarded-For` headers.
+#   4. Uses `handle_response` + `abort` after `snared` acknowledges with `204`
+#      to immediately terminate the client connection (equivalent to Nginx 444).
+#
+# Prerequisites:
+#   sudo usermod -aG snared caddy
+#   sudo caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+# =============================================================================
+
+{
+	servers {
+		# Only trust forwarded headers from local/private load balancers.
+		# Replace with your exact proxy/CDN CIDRs if behind a CDN, or omit
+		# `trusted_proxies` entirely when Caddy is directly internet-facing.
+		trusted_proxies static private_ranges
+		client_ip_headers X-Forwarded-For
+	}
+}
+
+# Reusable snippet: import inside any site block before your app handlers.
+(snared_honeypot) {
+	@snared_trap {
+		not path /.well-known/*
+		expression `{http.request.orig_uri}.matches("(?i)^/(\\.env(\\.|$|\\?)|\\.git(/|$|\\?)|\\.hg(/|$|\\?)|\\.svn(/|$|\\?)|\\.aws(/|$|\\?)|\\.docker(/|$|\\?)|\\.ssh(/|$|\\?)|\\.ht(access|passwd)($|\\?)|(wp-login|xmlrpc)\\.php($|\\?)|(wp-admin|wp-includes|wordpress)(/|$|\\?)|(phpmyadmin|pma|adminer(\\.php)?)(/|$|\\?)|cgi-bin(/|$|\\?)|vendor/phpunit(/|$|\\?)|actuator/(env|heapdump|gateway)(/|$|\\?))") || {http.request.orig_uri}.matches("(?i)(%2e%2e|%252e%252e|\\.\\./)")`
+	}
+
+	handle @snared_trap {
+		rewrite * /ban
+		reverse_proxy unix//run/snared/snared.sock {
+			# CRITICAL: Use `{client_ip}` (validated via `trusted_proxies`),
+			# never raw `{http.request.header.X-Forwarded-For}`.
+			header_up X-Real-IP {client_ip}
+			header_up X-Original-URI {http.request.orig_uri}
+			header_up X-Snared-Profile instant
+
+			transport http {
+				dial_timeout 200ms
+				response_header_timeout 200ms
+			}
+
+			# Once snared accepts the ban signal (204), drop the connection.
+			@snared_ok status 204
+			handle_response @snared_ok {
+				abort
+			}
+		}
+	}
+}
+
+example.com {
+	import snared_honeypot
+
+	# Your normal application upstream
+	reverse_proxy 127.0.0.1:8080
+}

@@ -1,0 +1,38 @@
+# =============================================================================
+# snared-tcp-bridge.service — Loopback-only TCP-to-Unix bridge for Traefik
+# =============================================================================
+# Traefik HTTP services require `http://` TCP targets, whereas `snared` listens
+# on `/run/snared/snared.sock`. This minimal systemd unit bridges strictly
+# `127.0.0.1:9109` (loopback only — never exposed externally) to the Unix socket.
+#
+# Install:
+#   sudo apt-get install -y socat
+#   sudo cp examples/traefik/snared-tcp-bridge.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now snared-tcp-bridge.service
+# =============================================================================
+
+[Unit]
+Description=Loopback TCP-to-Unix bridge for snared (Traefik integration)
+After=snared.service
+Requires=snared.service
+
+[Service]
+Type=simple
+User=snared
+Group=snared
+ExecStart=/usr/bin/socat TCP-LISTEN:9109,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/snared/snared.sock
+Restart=on-failure
+RestartSec=2s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+# =============================================================================
+# snared — Traefik v3 Static Configuration Snippet
+# =============================================================================
+#
+# Anti-spoofing note:
+#   By default (`forwardedHeaders.insecure: false`), Traefik overwrites
+#   `X-Real-IP` with the direct TCP peer IP, preventing clients from spoofing
+#   their address. ONLY list `trustedIPs` for verified upstream load balancers
+#   or CDN edge CIDRs; NEVER set `insecure: true`.
+# =============================================================================
+
+entryPoints:
+  websecure:
+    address: ":443"
+    forwardedHeaders:
+      insecure: false
+      # Uncomment and restrict to your exact LB/CDN CIDRs if Traefik is behind
+      # another proxy:
+      # trustedIPs:
+      #   - "10.0.10.0/24"
+      #   - "fd00:10::/48"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic-snared.yml
+    watch: true

@@ -10,6 +10,7 @@ use snared::allowlist::Allowlist;
 use snared::cli::{clear_daemon_state, StateClearOutcome};
 use snared::config::PolicyConfig;
 use snared::dedupe::DedupeCache;
+use snared::metrics::Metrics;
 use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
 
@@ -158,7 +159,9 @@ async fn unban_clears_live_daemon_dedupe_state_over_unix_socket() {
         allowlist: Arc::new(Allowlist::default()),
         dedupe: Arc::clone(&dedupe),
         policy: Arc::new(PolicyEngine::new(PolicyConfig::default(), 1024)),
+        metrics: Arc::new(Metrics::new()),
         tx,
+        webhook_tx: None,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

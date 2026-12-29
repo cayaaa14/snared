@@ -76,3 +76,26 @@ cidrs = [
 level = "info"
 # Output format: pretty | json
 format = "pretty"
+
+[metrics]
+# Optional Prometheus /metrics endpoint (disabled by default).
+enabled = false
+# Bind to localhost TCP (e.g. "127.0.0.1:9108") and/or a dedicated Unix socket.
+listen_addr = "127.0.0.1:9108"
+# socket_path = "/run/snared/metrics.sock"
+# socket_mode = "0660"
+
+[webhook]
+# Optional rate-limited webhook alerts for bans (disabled by default).
+enabled = false
+# Supported providers: "discord" | "telegram" | "ntfy"
+provider = "discord"
+url = ""
+# Required when provider = "telegram"
+# chat_id = "-1001234567890"
+# Optional title header when provider = "ntfy"
+# title = "snared ban alert"
+# Maximum alerts sent per sliding rate-limit window (prevents alert storms).
+rate_limit_max = 10
+rate_limit_window = "60s"
+timeout = "5s"

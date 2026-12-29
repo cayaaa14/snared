@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -12,10 +12,12 @@ use snared::allowlist::Allowlist;
 use snared::cli::{run_subcommand, Command};
 use snared::config::{DaemonConfig, LogFormat, NftBackendKind, DEFAULT_CONFIG_PATH};
 use snared::dedupe::DedupeCache;
+use snared::metrics::{serve_metrics_tcp, serve_metrics_unix, Metrics};
 use snared::netlink::NetlinkBackend;
 use snared::nft::{FirewallBackend, NftCliBackend, NftTarget, SubprocessNftExecutor};
 use snared::policy::PolicyEngine;
 use snared::server::{bind_unix_socket, build_router, serve_unix, AppState};
+use snared::webhook::{run_webhook_worker, HttpWebhookTransport};
 use snared::worker::{run_batch_worker, BatchWorkerConfig};
 
 #[derive(Debug, Parser)]
@@ -57,7 +59,7 @@ async fn main() -> ExitCode {
 
     if cli.check_config {
         println!(
-            "Configuration valid: {} (socket={}, mode={:04o}, backend={}, table=inet {}, chain={}, auto_bootstrap={}, profiles={}, allowlist={})",
+            "Configuration valid: {} (socket={}, mode={:04o}, backend={}, table=inet {}, chain={}, auto_bootstrap={}, metrics={}, webhook={}, profiles={}, allowlist={})",
             cli.config.display(),
             config.socket_path.display(),
             config.socket_mode,
@@ -65,6 +67,8 @@ async fn main() -> ExitCode {
             config.nft_table,
             config.nft_chain,
             config.nft_auto_bootstrap,
+            config.metrics.enabled,
+            config.webhook.enabled,
             config.policy.profiles.len(),
             config.allowlist.len(),
         );
@@ -144,6 +148,55 @@ async fn main() -> ExitCode {
         }
     };
 
+    let metrics = Arc::new(Metrics::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Optional Prometheus /metrics listener(s)
+    let mut aux_handles = Vec::new();
+    if config.metrics.enabled {
+        if let Some(addr) = config.metrics.listen_addr {
+            let m = Arc::clone(&metrics);
+            let rx = shutdown_rx.clone();
+            aux_handles.push(tokio::spawn(async move {
+                info!(%addr, "Prometheus /metrics TCP listener started");
+                if let Err(err) = serve_metrics_tcp(addr, m, wait_for_shutdown(rx)).await {
+                    error!(%addr, error = %err, "Prometheus /metrics TCP server exited with error");
+                }
+            }));
+        }
+        if let Some(path) = config.metrics.socket_path.clone() {
+            let m = Arc::clone(&metrics);
+            let mode = config.metrics.socket_mode;
+            let rx = shutdown_rx.clone();
+            aux_handles.push(tokio::spawn(async move {
+                info!(path = %path.display(), "Prometheus /metrics Unix socket listener started");
+                if let Err(err) = serve_metrics_unix(path, mode, m, wait_for_shutdown(rx)).await {
+                    error!(error = %err, "Prometheus /metrics Unix server exited with error");
+                }
+            }));
+        }
+    }
+
+    // Optional rate-limited webhook worker
+    let webhook_tx = if config.webhook.enabled {
+        let (wh_tx, wh_rx) = mpsc::channel(config.webhook.channel_capacity);
+        let wh_cfg = config.webhook.clone();
+        let wh_metrics = Arc::clone(&metrics);
+        let transport = Arc::new(HttpWebhookTransport);
+        info!(
+            provider = %wh_cfg.provider,
+            rate_limit_max = wh_cfg.rate_limit_max,
+            rate_limit_window_secs = wh_cfg.rate_limit_window.as_secs(),
+            "webhook alert notifier enabled"
+        );
+        aux_handles.push(tokio::spawn(run_webhook_worker(
+            wh_rx, wh_cfg, transport, wh_metrics,
+        )));
+        Some(wh_tx)
+    } else {
+        None
+    };
+
     info!(
         config = %cli.config.display(),
         socket = %config.socket_path.display(),
@@ -154,6 +207,8 @@ async fn main() -> ExitCode {
         set_v4 = %config.nft_set_v4,
         set_v6 = %config.nft_set_v6,
         auto_bootstrap = config.nft_auto_bootstrap,
+        metrics_enabled = config.metrics.enabled,
+        webhook_enabled = config.webhook.enabled,
         default_profile = %config.policy.default_profile,
         profiles = config.policy.profiles.len(),
         ban_ttl_secs = config.ban_ttl.as_secs(),
@@ -169,7 +224,12 @@ async fn main() -> ExitCode {
         flush_interval: config.batch_flush_interval,
         target: nft_target,
     };
-    let worker_handle = tokio::spawn(run_batch_worker(rx, backend, worker_config));
+    let worker_handle = tokio::spawn(run_batch_worker(
+        rx,
+        backend,
+        worker_config,
+        Arc::clone(&metrics),
+    ));
 
     let state = AppState {
         allowlist: Arc::new(Allowlist::new(config.allowlist)),
@@ -178,16 +238,25 @@ async fn main() -> ExitCode {
             config.dedupe_max_entries,
         )),
         policy: Arc::new(PolicyEngine::new(config.policy, config.dedupe_max_entries)),
+        metrics,
         tx,
+        webhook_tx,
     };
 
     let app = build_router(state);
-    let serve_result = serve_unix(listener, config.socket_path, app, shutdown_signal()).await;
+    let serve_result = serve_unix(listener, config.socket_path, app, async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await;
 
-    // App router (holding `tx`) is dropped when `serve_unix` returns, allowing
-    // the background worker to flush any remaining queued bans and exit cleanly.
+    // App router (holding `tx` and `webhook_tx`) is dropped when `serve_unix` returns,
+    // allowing background workers to flush and exit cleanly.
     if let Err(err) = worker_handle.await {
         error!(error = %err, "batch worker task failed");
+    }
+    for handle in aux_handles {
+        let _ = handle.await;
     }
 
     match serve_result {
@@ -198,6 +267,14 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(error = %err, "Unix socket server exited with error");
             ExitCode::FAILURE
+        }
+    }
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,6 +56,76 @@ pub enum LogFormat {
     #[default]
     Pretty,
     Json,
+}
+
+/// Supported webhook providers under `[webhook]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookProvider {
+    #[default]
+    Discord,
+    Telegram,
+    Ntfy,
+}
+
+impl fmt::Display for WebhookProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Discord => f.write_str("discord"),
+            Self::Telegram => f.write_str("telegram"),
+            Self::Ntfy => f.write_str("ntfy"),
+        }
+    }
+}
+
+/// Validated `[metrics]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub listen_addr: Option<SocketAddr>,
+    pub socket_path: Option<PathBuf>,
+    pub socket_mode: u32,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: None,
+            socket_path: None,
+            socket_mode: 0o660,
+        }
+    }
+}
+
+/// Validated `[webhook]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookConfig {
+    pub enabled: bool,
+    pub provider: WebhookProvider,
+    pub url: String,
+    pub chat_id: Option<String>,
+    pub title: Option<String>,
+    pub rate_limit_max: usize,
+    pub rate_limit_window: Duration,
+    pub timeout: Duration,
+    pub channel_capacity: usize,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: WebhookProvider::Discord,
+            url: String::new(),
+            chat_id: None,
+            title: None,
+            rate_limit_max: 10,
+            rate_limit_window: Duration::from_secs(60),
+            timeout: Duration::from_secs(5),
+            channel_capacity: 256,
+        }
+    }
 }
 
 /// Supported ban enforcement modes for a policy profile under `[policy.profiles.<name>]`.
@@ -172,6 +242,10 @@ pub struct DaemonConfig {
     pub policy: PolicyConfig,
     /// Logging level and output format.
     pub logging: LoggingConfig,
+    /// Optional Prometheus `/metrics` endpoint configuration.
+    pub metrics: MetricsConfig,
+    /// Optional rate-limited webhook alert notifier configuration.
+    pub webhook: WebhookConfig,
 }
 
 impl Default for DaemonConfig {
@@ -198,6 +272,8 @@ impl Default for DaemonConfig {
             allowlist: Vec::new(),
             policy,
             logging: LoggingConfig::default(),
+            metrics: MetricsConfig::default(),
+            webhook: WebhookConfig::default(),
         }
     }
 }
@@ -210,6 +286,8 @@ struct RawConfig {
     policy: RawPolicyConfig,
     allowlist: RawAllowlistConfig,
     logging: RawLoggingConfig,
+    metrics: RawMetricsConfig,
+    webhook: RawWebhookConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +388,56 @@ struct RawLoggingConfig {
     format: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawMetricsConfig {
+    enabled: bool,
+    listen_addr: Option<String>,
+    socket_path: Option<PathBuf>,
+    socket_mode: String,
+}
+
+impl Default for RawMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: None,
+            socket_path: None,
+            socket_mode: "0660".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawWebhookConfig {
+    enabled: bool,
+    provider: WebhookProvider,
+    url: String,
+    chat_id: Option<String>,
+    title: Option<String>,
+    rate_limit_max: usize,
+    rate_limit_window: String,
+    timeout: String,
+    channel_capacity: usize,
+}
+
+impl Default for RawWebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: WebhookProvider::Discord,
+            url: String::new(),
+            chat_id: None,
+            title: None,
+            rate_limit_max: 10,
+            rate_limit_window: "60s".to_string(),
+            timeout: "5s".to_string(),
+            channel_capacity: 256,
+        }
+    }
+}
+
 impl Default for RawLoggingConfig {
     fn default() -> Self {
         Self {
@@ -395,6 +523,12 @@ impl DaemonConfig {
         // [logging]
         let logging = validate_logging(raw.logging)?;
 
+        // [metrics]
+        let metrics = validate_metrics(raw.metrics)?;
+
+        // [webhook]
+        let webhook = validate_webhook(raw.webhook)?;
+
         Ok(Self {
             socket_path: raw.server.socket_path,
             socket_mode,
@@ -415,6 +549,8 @@ impl DaemonConfig {
             allowlist,
             policy,
             logging,
+            metrics,
+            webhook,
         })
     }
 }
@@ -724,6 +860,90 @@ pub fn validate_nft_identifier(field: &str, value: &str) -> Result<String, Confi
     Ok(trimmed.to_string())
 }
 
+fn validate_metrics(raw: RawMetricsConfig) -> Result<MetricsConfig, ConfigError> {
+    let socket_mode = parse_socket_mode(&raw.socket_mode)?;
+    let mut listen_addr = match raw.listen_addr {
+        Some(raw_addr) => {
+            let trimmed = raw_addr.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let parsed: SocketAddr = trimmed.parse().map_err(|_| {
+                    ConfigError::new(format!(
+                        "invalid metrics.listen_addr '{trimmed}': expected host:port (e.g. 127.0.0.1:9108)"
+                    ))
+                })?;
+                Some(parsed)
+            }
+        }
+        None => None,
+    };
+
+    let socket_path = raw.socket_path.filter(|p| !p.as_os_str().is_empty());
+
+    if raw.enabled && listen_addr.is_none() && socket_path.is_none() {
+        listen_addr = Some("127.0.0.1:9108".parse().expect("valid default socket addr"));
+    }
+
+    Ok(MetricsConfig {
+        enabled: raw.enabled,
+        listen_addr,
+        socket_path,
+        socket_mode,
+    })
+}
+
+fn validate_webhook(raw: RawWebhookConfig) -> Result<WebhookConfig, ConfigError> {
+    if raw.rate_limit_max == 0 {
+        return Err(ConfigError::new(
+            "webhook.rate_limit_max must be greater than 0",
+        ));
+    }
+    if raw.channel_capacity == 0 {
+        return Err(ConfigError::new(
+            "webhook.channel_capacity must be greater than 0",
+        ));
+    }
+    let rate_limit_window =
+        parse_nonzero_duration("webhook.rate_limit_window", &raw.rate_limit_window)?;
+    let timeout = parse_nonzero_duration("webhook.timeout", &raw.timeout)?;
+
+    let url = raw.url.trim().to_string();
+    let chat_id = raw
+        .chat_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = raw
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if raw.enabled {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ConfigError::new(
+                "webhook.url must start with http:// or https:// when webhook.enabled = true",
+            ));
+        }
+        if raw.provider == WebhookProvider::Telegram && chat_id.is_none() {
+            return Err(ConfigError::new(
+                "webhook.chat_id is required when webhook.provider = 'telegram'",
+            ));
+        }
+    }
+
+    Ok(WebhookConfig {
+        enabled: raw.enabled,
+        provider: raw.provider,
+        url,
+        chat_id,
+        title,
+        rate_limit_max: raw.rate_limit_max,
+        rate_limit_window,
+        timeout,
+        channel_capacity: raw.channel_capacity,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,5 +1138,53 @@ backend = "netlink"
         assert_eq!(nl_cfg.nft_backend, NftBackendKind::Netlink);
 
         assert!(DaemonConfig::from_toml_str("[nftables]\nbackend = \"iptables\"\n").is_err());
+    }
+
+    #[test]
+    fn parses_metrics_webhook_and_json_logging_config() {
+        let cfg = DaemonConfig::from_toml_str(
+            r#"
+[logging]
+level = "debug"
+format = "json"
+
+[metrics]
+enabled = true
+listen_addr = "127.0.0.1:9108"
+
+[webhook]
+enabled = true
+provider = "telegram"
+url = "https://api.telegram.org/botTEST/sendMessage"
+chat_id = "-100999"
+rate_limit_max = 5
+rate_limit_window = "30s"
+timeout = "3s"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.logging.format, LogFormat::Json);
+        assert!(cfg.metrics.enabled);
+        assert_eq!(
+            cfg.metrics.listen_addr,
+            Some("127.0.0.1:9108".parse().unwrap())
+        );
+        assert!(cfg.webhook.enabled);
+        assert_eq!(cfg.webhook.provider, WebhookProvider::Telegram);
+        assert_eq!(cfg.webhook.chat_id.as_deref(), Some("-100999"));
+        assert_eq!(cfg.webhook.rate_limit_max, 5);
+        assert_eq!(cfg.webhook.rate_limit_window, Duration::from_secs(30));
+
+        // Telegram requires chat_id when enabled
+        assert!(DaemonConfig::from_toml_str(
+            r#"
+[webhook]
+enabled = true
+provider = "telegram"
+url = "https://api.telegram.org/botTEST/sendMessage"
+"#
+        )
+        .is_err());
     }
 }
